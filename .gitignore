@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+*.p8
+*-service-account*.json
+node_modules/
+target/
+.logs/
+.workspace/
+specs/*/evidence/
+.nx/
+dist/
+google-services*.json
+GoogleService-Info.plist
+apps/mobile/public/livekit-client.e2ee.worker.mjs
+!tools/license-fixtures/**/node_modules/

@@ -1,0 +1,391 @@
+syntax = "proto3";
+
+package wisetalk.identity.v1;
+
+// IdentityService owns phone-number identity, Accounts and Devices (M3).
+service IdentityService {
+  // RequestCode issues a one-time code for a +380 number and hands it to the provider.
+  // Failures carry a code in the status details: RATE_LIMITED (RESOURCE_EXHAUSTED), UNSUPPORTED_REGION and
+  // INVALID_PHONE (INVALID_ARGUMENT), PROVIDER_UNAVAILABLE (UNAVAILABLE). The success answer is the same whether
+  // or not the number has an Account.
+  rpc RequestCode(RequestCodeRequest) returns (RequestCodeResponse);
+
+  // VerifyCode checks the one-time code and, when it is right, creates the Account and its Primary Device (the
+  // Device's Ed25519 identity public key is stored). Failures carry a code in the status details: INVALID_CODE
+  // (wrong, expired, used or retired after 5 wrong entries; the answers are the same), INVALID_DEVICE,
+  // INVALID_PHONE and UNSUPPORTED_REGION (INVALID_ARGUMENT), RATE_LIMITED (RESOURCE_EXHAUSTED, too many entries for the
+  // number or from the client address).
+  // A number that already has an Account is a re-registration (ADR 0009): once the code (and the PIN, if the Account has
+  // a lock) is proven, in ONE transaction every earlier Device is revoked (every refresh token is closed), the new Device
+  // becomes the Primary Device, and the event AccountReregistered is written to the outbox. The answer is the same shape
+  // as for a first registration.
+  // Every attempt that passes code verification, including one the PIN then refuses (and a VerifyPin check), leaves a
+  // Notice for the Account's Primary Device at that time (see ListNotices); a refused attempt revokes nothing.
+  // Registration Lock: when the number's Account has a PIN, the request needs `pin` as well, checked only after the
+  // code is proven (a wrong code never touches the PIN tries) and leaving the code usable when refused. Refusals
+  // (FAILED_PRECONDITION, code in the details): PIN_REQUIRED (no pin sent), INVALID_PIN (wrong; 5 wrong tries lock
+  // registration), REGISTRATION_LOCKED (24 h, then 48 h, doubling to 7 days; the right PIN is refused too while it
+  // lasts). A lock lapses after 7 days without Account activity. A malformed pin is INVALID_PIN_FORMAT
+  // (INVALID_ARGUMENT).
+  rpc VerifyCode(VerifyCodeRequest) returns (VerifyCodeResponse);
+
+  // SetPin sets or replaces the Registration Lock PIN of the calling Account (edge passes the account id of the checked
+  // access token; internal callers only). Replacing an existing PIN needs `current_pin`. Only an Argon2id hash is stored.
+  // Failures: INVALID_PIN_FORMAT (INVALID_ARGUMENT), PIN_REQUIRED, INVALID_PIN and REGISTRATION_LOCKED
+  // (FAILED_PRECONDITION); DEVICE_NOT_FOUND (NOT_FOUND) when `device_id` is not a live Device of the Account.
+  rpc SetPin(SetPinRequest) returns (SetPinResponse);
+
+  // VerifyPin checks the Registration Lock PIN for a registration in progress without spending the one-time code, so a
+  // client can report a wrong PIN at once. The code is proven first (INVALID_CODE), then the PIN is judged and counted
+  // exactly as in VerifyCode.
+  rpc VerifyPin(VerifyPinRequest) returns (VerifyPinResponse);
+
+  // Refresh trades a refresh token for a new Session; the presented token is spent (rotation). Presenting a just-rotated
+  // token again within the short grace window (10 s, ADR 0008) issues a fresh Session without revoking the chain; presenting
+  // it after the grace window is treated as theft and revokes every refresh token of that Device. A token that is unknown,
+  // expired, revoked, or rotated past the grace window fails with UNAUTHENTICATED and details INVALID_REFRESH.
+  rpc Refresh(RefreshRequest) returns (RefreshResponse);
+
+  // RevokeDevice closes the Device's refresh tokens for good (its access token lapses on its own, within 15 minutes) and
+  // writes a DeviceRevoked event to the identity outbox on first revocation. Idempotent. NOT_FOUND with details
+  // DEVICE_NOT_FOUND for an unknown Device. Internal callers only.
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
+
+  // ListNotices returns the Notices stored for one Device (newest first, at most 50): the Account's Primary Device is
+  // told of every registration attempt on its number. edge passes the account id and device id of the checked access
+  // token; internal callers only.
+  rpc ListNotices(ListNoticesRequest) returns (ListNoticesResponse);
+
+  // ReadFinalNotices is the one read left to a Device revoked by a completed re-registration (ADR 0009): its access token
+  // has expired and its refresh token no longer refreshes, so it presents its LAST refresh token (the one live when the
+  // Device was revoked) and receives the Notices addressed to it, newest first, at most 50. It grants nothing else: no
+  // Session is issued. The token is spent by the read, so a second read fails. UNAUTHENTICATED with details INVALID_REFRESH
+  // for every refusal alike: unknown, expired, rotated or already spent token; a Device that is still live; a Device revoked
+  // without a REGISTRATION_COMPLETED Notice addressed to it (RevokeDevice, a Linked Device). Internal callers only.
+  rpc ReadFinalNotices(ReadFinalNoticesRequest) returns (ReadFinalNoticesResponse);
+
+  // GetDeviceKey returns the Ed25519 identity public key registered for a LIVE Device (read-only). A Device that is
+  // revoked, unknown or not a valid id is NOT_FOUND with details DEVICE_NOT_FOUND, all alike. edge uses it to give
+  // svc-keys the key a KeyPackage publish is verified against, and so to refuse a publish for a revoked Device (its access
+  // token stays valid for up to 15 minutes). Internal callers only.
+  rpc GetDeviceKey(GetDeviceKeyRequest) returns (GetDeviceKeyResponse);
+
+  // ListAccountDevices returns active (non-revoked) Device IDs for each requested Account ID.
+  // Internal callers only (e.g. svc-contacts enriching contact discovery matches).
+  rpc ListAccountDevices(ListAccountDevicesRequest) returns (ListAccountDevicesResponse);
+
+  // PeekDevCode reads the latest code the dev provider left in its sink. Test-only: served only when the service
+  // runs with DEV_OTP_SINK=1, UNIMPLEMENTED otherwise.
+  rpc PeekDevCode(PeekDevCodeRequest) returns (PeekDevCodeResponse);
+
+  // ListMyDevices lists all active (non-revoked) Devices belonging to the calling Account, ordered by slot ascending
+  // (slot 0 = Primary, slots 1..4 = Linked). Internal callers only.
+  rpc ListMyDevices(ListMyDevicesRequest) returns (ListMyDevicesResponse);
+
+  // CreateLinkSession creates a short-lived (120 s) unauthenticated QR linking session in Valkey for a new Linked Device.
+  // Returns an opaque session_id and single-use poll_secret (never exposed to other callers).
+  rpc CreateLinkSession(CreateLinkSessionRequest) returns (CreateLinkSessionResponse);
+
+  // ApproveLinkSession is called by an Account's Primary Device (slot 0) after scanning/pasting a Linked Device's QR URI.
+  // Verifies expected_identity_public_key matches the session, enforces max 4 Linked Devices (slots 1..4), allocates the
+  // lowest free slot, inserts the Device, and marks the session APPROVED.
+  // Failures: PRIMARY_DEVICE_REQUIRED (PERMISSION_DENIED), MAX_DEVICES_REACHED (FAILED_PRECONDITION),
+  // LINK_SESSION_NOT_FOUND (NOT_FOUND), LINK_SESSION_EXPIRED (FAILED_PRECONDITION), LINK_KEY_MISMATCH (FAILED_PRECONDITION).
+  rpc ApproveLinkSession(ApproveLinkSessionRequest) returns (ApproveLinkSessionResponse);
+
+  // CompleteLinkSession is polled by the linking Device with its poll_secret (compared in constant time).
+  // Returns LINK_SESSION_STATUS_PENDING without consuming the session while awaiting Primary approval; once APPROVED,
+  // atomically consumes the session and issues a Device-bound Session (access JWT + refresh token).
+  rpc CompleteLinkSession(CompleteLinkSessionRequest) returns (CompleteLinkSessionResponse);
+
+  // PublishHistoryReady stores an opaque AEAD-sealed history-transfer manifest for a newly linked Device (15 min TTL)
+  // and notifies the target Device via realtime (`device.history_ready`). Primary Device only.
+  rpc PublishHistoryReady(PublishHistoryReadyRequest) returns (PublishHistoryReadyResponse);
+
+  // GetHistoryReady fetches the opaque AEAD-sealed history-transfer manifest for the calling target Device.
+  rpc GetHistoryReady(GetHistoryReadyRequest) returns (GetHistoryReadyResponse);
+}
+
+message RequestCodeRequest {
+  // E.164 number.
+  string phone = 1;
+  // Client address as seen by edge.
+  string client_ip = 2;
+  // Random installation id from the X-Client-Fingerprint header.
+  string fingerprint = 3;
+}
+
+// Empty on purpose: nothing in the answer may depend on the number.
+message RequestCodeResponse {}
+
+message PeekDevCodeRequest {
+  string phone = 1;
+}
+
+message PeekDevCodeResponse {
+  // Empty when the sink holds no code for the number.
+  string code = 1;
+}
+
+message VerifyCodeRequest {
+  // E.164 number.
+  string phone = 1;
+  // The 6 digits the user entered.
+  string code = 2;
+  // Human label of the Device, 1-64 characters.
+  string device_name = 3;
+  // Raw 32-byte Ed25519 public key (RFC 8032) of the new Device.
+  bytes identity_public_key = 4;
+  // Registration Lock PIN, 6 digits; empty when the client has none. Required only if the Account has a lock.
+  string pin = 5;
+  // Client address as seen by edge. Entries are limited per number (15 an hour) and per address (60 an hour, IPv6 as /64),
+  // counted together with VerifyPin, before the code is judged: RATE_LIMITED (RESOURCE_EXHAUSTED) and the code is untouched.
+  // Not in the spec's limits table (review item R-03); the values are assumptions.
+  string client_ip = 6;
+}
+
+message VerifyCodeResponse {
+  string account_id = 1;
+  string device_id = 2;
+  // The first Session of the new Device.
+  Session session = 3;
+}
+
+// A Device-bound pair (ADR 0008). The access token is an EdDSA JWT (kid, sub = account id, did = device id, 15 minutes);
+// the refresh token is opaque and single use.
+message Session {
+  string account_id = 1;
+  string device_id = 2;
+  string access_token = 3;
+  // Unix seconds at which the access token expires.
+  int64 access_expires_at = 4;
+  string refresh_token = 5;
+  // Unix seconds at which the refresh token expires (30 days; every rotation starts a new window).
+  int64 refresh_expires_at = 6;
+}
+
+message RefreshRequest {
+  string refresh_token = 1;
+  // Client address as seen by edge, used for per-IP rate limiting.
+  string client_ip = 2;
+}
+
+message RefreshResponse {
+  Session session = 1;
+}
+
+message RevokeDeviceRequest {
+  string device_id = 1;
+  // Optional caller identity passed by edge for Primary/self-only authorization (M9).
+  // When set, svc-identity verifies caller_device_id is slot 0 (Primary) of the same Account or equals device_id,
+  // and refuses revoking slot 0 (CANNOT_REVOKE_PRIMARY).
+  string caller_account_id = 2;
+  string caller_device_id = 3;
+}
+
+message RevokeDeviceResponse {}
+
+message SetPinRequest {
+  string account_id = 1;
+  // New PIN, exactly 6 digits.
+  string pin = 2;
+  // The PIN being replaced; empty when none is set.
+  string current_pin = 3;
+  // The calling Device (edge passes the device id of the checked access token). It must be live (not revoked): a revoked
+  // Device's access token stays valid for up to 15 minutes but may not change the lock. Otherwise DEVICE_NOT_FOUND (NOT_FOUND).
+  string device_id = 4;
+}
+
+message SetPinResponse {}
+
+message VerifyPinRequest {
+  // E.164 number.
+  string phone = 1;
+  // The 6 digits the user entered; proven but not spent.
+  string code = 2;
+  // Registration Lock PIN, 6 digits; empty when the client has none.
+  string pin = 3;
+  // Client address as seen by edge; counted with VerifyCode entries (see VerifyCodeRequest.client_ip).
+  string client_ip = 4;
+}
+
+message VerifyPinResponse {
+  // False when the number has no lock in force; true when the PIN was right.
+  bool pin_required = 1;
+}
+
+message ListNoticesRequest {
+  string account_id = 1;
+  // The calling Device; only Notices addressed to it are returned.
+  string device_id = 2;
+}
+
+message GetDeviceKeyRequest {
+  string device_id = 1;
+}
+
+message GetDeviceKeyResponse {
+  // Raw 32-byte Ed25519 public key (RFC 8032) the Device registered.
+  bytes identity_public_key = 1;
+}
+
+message ListAccountDevicesRequest {
+  repeated string account_ids = 1;
+}
+
+message AccountDevices {
+  string account_id = 1;
+  repeated string device_ids = 2;
+}
+
+message ListAccountDevicesResponse {
+  repeated AccountDevices accounts = 1;
+}
+
+message ReadFinalNoticesRequest {
+  string refresh_token = 1;
+  // Client address as seen by edge, used for per-IP rate limiting.
+  string client_ip = 2;
+}
+
+message ReadFinalNoticesResponse {
+  repeated Notice notices = 1;
+}
+
+message ListNoticesResponse {
+  repeated Notice notices = 1;
+}
+
+// Tells a Device that someone tried to register its Account's number on another phone.
+message Notice {
+  string id = 1;
+  // REGISTRATION_COMPLETED: the new phone is now the Primary Device and this Device was revoked.
+  // REGISTRATION_REFUSED_PIN_REQUIRED, REGISTRATION_REFUSED_INVALID_PIN, REGISTRATION_REFUSED_LOCKED: the code was
+  // proven but the Registration Lock held the attempt back; nothing was revoked.
+  // PIN_CHECKED: the code was proven and the PIN was checked ahead of registration (VerifyPin) without a refusal.
+  string outcome = 2;
+  // Unix seconds.
+  int64 created_at = 3;
+}
+
+// Kafka event `wisetalk.identity.v1.AccountReregistered` (topic of the same name, key = account_id, JSON per the proto3
+// JSON mapping), written to the identity outbox in the transaction that revokes the earlier Devices. Consumers dedupe on
+// the message-id header. svc-keys deletes the KeyPackages of every revoked Device.
+message AccountReregistered {
+  string account_id = 1;
+  // The Device that is now the Primary Device.
+  string new_device_id = 2;
+  // Every Device this registration revoked (Primary and Linked); empty if none was live.
+  repeated string revoked_device_ids = 3;
+  // RFC 3339 time of the registration.
+  string occurred_at = 4;
+}
+
+// Kafka event `wisetalk.identity.v1.DeviceRevoked` (topic of the same name, key = account_id, JSON per the proto3
+// JSON mapping), written to the identity outbox in the transaction that revokes a single Device via RevokeDevice.
+message DeviceRevoked {
+  string account_id = 1;
+  string device_id = 2;
+  // RFC 3339 time of the revocation.
+  string occurred_at = 3;
+}
+
+enum DeviceRole {
+  DEVICE_ROLE_UNSPECIFIED = 0;
+  DEVICE_ROLE_PRIMARY = 1;
+  DEVICE_ROLE_LINKED = 2;
+}
+
+enum LinkSessionStatus {
+  LINK_SESSION_STATUS_UNSPECIFIED = 0;
+  LINK_SESSION_STATUS_PENDING = 1;
+  LINK_SESSION_STATUS_APPROVED = 2;
+}
+
+message DeviceInfo {
+  string device_id = 1;
+  uint32 slot = 2;
+  DeviceRole role = 3;
+  string name = 4;
+  // Raw 32-byte Ed25519 identity public key (matching OpenMLS BasicCredential).
+  bytes identity_public_key = 5;
+  // Unix seconds.
+  int64 created_at = 6;
+}
+
+message ListMyDevicesRequest {
+  string account_id = 1;
+  string caller_device_id = 2;
+}
+
+message ListMyDevicesResponse {
+  repeated DeviceInfo devices = 1;
+}
+
+message CreateLinkSessionRequest {
+  string device_name = 1;
+  // Raw 32-byte Ed25519 public key (RFC 8032) of the linking Device.
+  bytes identity_public_key = 2;
+  string client_ip = 3;
+}
+
+message CreateLinkSessionResponse {
+  string session_id = 1;
+  string poll_secret = 2;
+  // Unix milliseconds.
+  int64 expires_at_ms = 3;
+}
+
+message ApproveLinkSessionRequest {
+  string session_id = 1;
+  string approver_account_id = 2;
+  string approver_device_id = 3;
+  // Expected 32-byte Ed25519 public key read from the QR code; must match the session's key (LINK_KEY_MISMATCH).
+  bytes expected_identity_public_key = 4;
+  // Optional override label for the Linked Device.
+  string device_name = 5;
+}
+
+message ApproveLinkSessionResponse {
+  DeviceInfo linked_device = 1;
+}
+
+message CompleteLinkSessionRequest {
+  string session_id = 1;
+  string poll_secret = 2;
+}
+
+message CompleteLinkSessionResponse {
+  LinkSessionStatus status = 1;
+  string account_id = 2;
+  string device_id = 3;
+  uint32 slot = 4;
+  Session session = 5;
+  string primary_device_id = 6;
+}
+
+message PublishHistoryReadyRequest {
+  string session_id = 1;
+  string account_id = 2;
+  string primary_device_id = 3;
+  string target_device_id = 4;
+  // Opaque AEAD-sealed transfer manifest (encrypted with linkSecret on client; never readable by server).
+  bytes sealed_manifest = 5;
+}
+
+message PublishHistoryReadyResponse {
+  int64 expires_at_ms = 1;
+}
+
+message GetHistoryReadyRequest {
+  string session_id = 1;
+  string account_id = 2;
+  string requester_device_id = 3;
+}
+
+message GetHistoryReadyResponse {
+  bool ready = 1;
+  bytes sealed_manifest = 2;
+  string primary_device_id = 3;
+  int64 expires_at_ms = 4;
+}

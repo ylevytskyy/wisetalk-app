@@ -1,0 +1,17 @@
+---
+rust:
+  directory: ./rust
+  manifestPath: Cargo.toml
+bindings:
+  ts: src/generated
+  cpp: cpp/generated
+  uniffiToml: ./rust/uniffi.toml
+turboModule:
+  entrypoint: src/index.ts
+android:
+  targets:
+    - arm64-v8a
+ios:
+  targets:
+    - aarch64-apple-ios
+    - aarch64-apple-ios-sim

@@ -1,0 +1,46 @@
+{
+  "format": "wisetalk.group-meta-aead/v1",
+  "cipher": "AES-256-GCM",
+  "aadPrefix": "wisetalk-group-meta-v1",
+  "nonceLengthBytes": 12,
+  "tagLengthBytes": 16,
+  "wireLayout": "nonce(12) || ciphertext || tag(16)",
+  "vectors": [
+    {
+      "name": "empty-plaintext",
+      "keyHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "nonceHex": "aaaaaaaaaaaaaaaaaaaaaaaa",
+      "conversationId": "00000000-0000-4000-8000-000000000001",
+      "metaVersion": 1,
+      "plaintextHex": "",
+      "ciphertextHex": "aaaaaaaaaaaaaaaaaaaaaaaa14cf4fa185d034564a7f646a5823b664"
+    },
+    {
+      "name": "basic-group-json",
+      "keyHex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "nonceHex": "bbbbbbbbbbbbbbbbbbbbbbbb",
+      "conversationId": "00000000-0000-4000-8000-000000000002",
+      "metaVersion": 1,
+      "plaintextHex": "7b227469746c65223a225765656b656e642054726970222c226465736372697074696f6e223a224361727061746869616e73222c2276657273696f6e223a317d",
+      "ciphertextHex": "bbbbbbbbbbbbbbbbbbbbbbbbdfd1ad01ec4b7e9f18cf7f57ed7886a9360ae8a5d9bb67bdf88e321a03c8edb4bf4724a542f7128915a400ee742a45c69d64c63db89b665d477859b4868706032cf2b6ea54bcfc6cea1e24c15344fd74"
+    },
+    {
+      "name": "unicode-ukrainian-v7",
+      "keyHex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "nonceHex": "0102030405060708090a0b0c",
+      "conversationId": "conv-grp-uk-99",
+      "metaVersion": 7,
+      "plaintextHex": "7b227469746c65223a22d09fd0bed197d0b7d0b4d0bad0b020d0b220d09ad0b0d180d0bfd0b0d182d0b820f09f8f94efb88f222c226465736372697074696f6e223a22d097d0b1d196d18020d0be2030383a3030222c22617661746172426c6f62526566223a22626c6f622d616263222c2276657273696f6e223a377d",
+      "ciphertextHex": "0102030405060708090a0b0c7134e60dd8a0cde578a61a521688215c23b6ac575f8baad76c801655ffadb7879176d435fea9b87d8fd567597ff7b5f0ae847656e34945a44cd5a2fe84f2f692265a3f974549a9307e2d26501e695c059e27cb0dedad6c308d3a7394e4067f0b8d34e659240081c76f5b16243ece393615efc79b937bd4f53acd54eecb7c140dd485fd24547783cd07d1f9bd86"
+    },
+    {
+      "name": "max-u32-version",
+      "keyHex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "nonceHex": "ffffffffffffffffffffffff",
+      "conversationId": "conv-max-ver",
+      "metaVersion": 4294967295,
+      "plaintextHex": "726f74617465642d6d65746164617461",
+      "ciphertextHex": "fffffffffffffffffffffffff5c98a16507ae0bab6fa9b56e4b9cc658dd7de2ef6cd2f9e44adf5e7078e98c4"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "client-api",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "libs/client/api/src",
+  "projectType": "library",
+  "tags": ["type:data", "scope:client"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run", "cwd": "libs/client/api" } },
+    "build": { "executor": "nx:run-commands", "options": { "command": "tsc -p {projectRoot}/tsconfig.lib.json --noEmit" } }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "http://json-schema.org/schema",
+  "name": "@wisetalk/tools",
+  "version": "0.0.0",
+  "generators": {
+    "service": {
+      "factory": "./src/generators/service/generator",
+      "schema": "./src/generators/service/schema.json",
+      "description": "Stamp a NestJS service (kernel, gRPC health, outbox, Kafka relay, OTel, own schema and role) from the svc-echo wiring."
+    }
+  }
+}

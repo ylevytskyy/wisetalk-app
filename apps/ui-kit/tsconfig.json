@@ -1,0 +1,16 @@
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "types": ["jest", "node"],
+    "paths": {
+      "@wisetalk/ui-tokens": ["../../libs/ui/tokens/src/index.ts"],
+      "@wisetalk/ui-theme": ["../../libs/ui/theme/src/index.ts"],
+      "@wisetalk/ui-primitives": ["../../libs/ui/primitives/src/index.ts"],
+      "@wisetalk/ui-components": ["../../libs/ui/components/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx", ".storybook/**/*.ts", ".storybook/**/*.tsx", ".rnstorybook/**/*.ts", ".rnstorybook/**/*.tsx", "index.ts"]
+}

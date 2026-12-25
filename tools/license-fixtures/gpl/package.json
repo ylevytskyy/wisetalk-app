@@ -1,0 +1,6 @@
+{
+  "name": "license-fixture-gpl",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": { "gpl-pkg": "1.0.0" }
+}

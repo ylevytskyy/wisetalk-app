@@ -1,0 +1,13 @@
+apiVersion: v2
+name: wisetalk
+description: Cloud-neutral Kubernetes Helm chart for WiseTalk backend services (OKE Free Tier & AWS EKS)
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - wisetalk
+  - messaging
+  - e2ee
+  - grpc
+  - websocket
+home: https://github.com/ylevytskyy/wisetalk-app

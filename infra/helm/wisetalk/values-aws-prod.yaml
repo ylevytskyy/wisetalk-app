@@ -1,0 +1,146 @@
+# AWS EKS eu-central-1 production profile (ADR 0006 & DoD #7: 10k+ concurrent WS devices).
+# HA replicas, HorizontalPodAutoscaler, and PodDisruptionBudget enabled.
+
+config:
+  DB_POOL_MAX: "30"
+  WS_MAX_CONNECTIONS: "20000"
+  WS_MAX_CONNECTIONS_PER_IP: "1000"
+
+hpa:
+  enabled: true
+  targetCPUUtilizationPercentage: 65
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+services:
+  edge:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 250m
+        memory: 384Mi
+      limits:
+        cpu: 1000m
+        memory: 768Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 8
+
+  realtime:
+    replicas: 3
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 1536Mi
+    hpa:
+      minReplicas: 3
+      maxReplicas: 12
+
+  svc-identity:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 750m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+
+  svc-keys:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 750m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+
+  svc-contacts:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 750m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+
+  svc-messaging:
+    replicas: 3
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 1500m
+        memory: 1024Mi
+    hpa:
+      minReplicas: 3
+      maxReplicas: 10
+
+  svc-media:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 750m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+
+  svc-calls:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 750m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+
+  svc-notifications:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 150m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+
+  svc-groups:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 750m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6

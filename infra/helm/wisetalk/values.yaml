@@ -1,0 +1,337 @@
+# Default cloud-neutral values for WiseTalk backend services.
+# Zero secret values live here — all credentials and signing keys are injected
+# from an existing Kubernetes Secret (`secrets.existingSecretName`).
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  registry: ghcr.io/wisetalk
+  repositoryPrefix: wisetalk
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Existing Kubernetes Secret created out-of-band (External Secrets Operator,
+# Sealed Secrets, KMS, or operator `kubectl create secret`).
+# Expected keys include:
+#   VALKEY_URL, INTERNAL_AUTH_PUBLIC_KEYS, INTERNAL_AUTH_SIGNING_KEY,
+#   SESSION_PUBLIC_KEYS, SESSION_SIGNING_KEY,
+#   SVC_IDENTITY_DATABASE_URL, SVC_KEYS_DATABASE_URL, SVC_CONTACTS_DATABASE_URL,
+#   SVC_MESSAGING_DATABASE_URL, SVC_MEDIA_DATABASE_URL, SVC_CALLS_DATABASE_URL,
+#   SVC_NOTIFICATIONS_DATABASE_URL, SVC_GROUPS_DATABASE_URL,
+#   OPRF_SERVER_KEY, S3_ACCESS_KEY, S3_SECRET_KEY, LIVEKIT_API_KEY, LIVEKIT_API_SECRET,
+#   ADMIN_DATABASE_URL, SVC_*_DB_PASSWORD (when provisionJob.enabled=true).
+secrets:
+  existingSecretName: wisetalk-secrets
+
+# Shared non-secret runtime configuration rendered into the ConfigMap.
+config:
+  NODE_ENV: "production"
+  TRUST_PROXY_HOPS: "1"
+  EDGE_RATE_LIMIT_ENABLED: "1"
+  DB_POOL_MAX: "20"
+  DB_POOL_CONNECTION_TIMEOUT_MS: "5000"
+  KAFKA_BROKERS: "redpanda:9092"
+  RELAY_INTERVAL_MS: "500"
+  S3_ENDPOINT: "https://s3.example.invalid"
+  S3_REGION: "auto"
+  S3_MEDIA_BUCKET: "wisetalk-media"
+  LIVEKIT_URL: "wss://livekit.example.invalid"
+  OTP_PROVIDER: "live"
+  PUSH_PROVIDER: "live"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+  WS_MAX_CONNECTIONS: "20000"
+  WS_MAX_CONNECTIONS_PER_IP: "1000"
+  WS_MAX_CONNECTIONS_PER_DEVICE: "8"
+  WS_FRAME_RATE_PER_SEC: "30"
+  WS_FRAME_RATE_BURST: "60"
+  WS_HEARTBEAT_INTERVAL_MS: "30000"
+  WS_MAX_BUFFERED_BYTES: "1048576"
+
+# Global defaults for HPA and PodDisruptionBudget (enabled in values-aws-prod.yaml).
+hpa:
+  enabled: false
+  targetCPUUtilizationPercentage: 70
+
+pdb:
+  enabled: false
+  minAvailable: 1
+
+# Optional pre-install/pre-upgrade Helm hook Jobs running `provision.mjs` for
+# the 8 Postgres-backed `svc-*` services.
+provisionJob:
+  enabled: false
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+# Ingress routes `/v1/ws` to `realtime` (WebSocket) and `/v1/` to `edge` (REST).
+ingress:
+  enabled: true
+  className: nginx
+  annotations: {}
+  wsAnnotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/upstream-hash-by: "$remote_addr"
+  hosts:
+    - host: api.wisetalk.example
+  tls: []
+
+# Default-deny ingress NetworkPolicy with explicit allow rules matching the call graph.
+networkPolicy:
+  enabled: true
+  # Optional selectors restricting which ingress controller pods can reach edge/realtime.
+  ingressNamespaceSelector: {}
+  ingressPodSelector: {}
+
+# All 10 WiseTalk backend services.
+# Each service explicitly declares `secretKeys` mounted via `secretKeyRef` so least-privilege
+# isolation is preserved (e.g. `edge`/`realtime` never receive DB superuser or session signing keys).
+services:
+  edge:
+    protocol: http
+    port: 3105
+    replicas: 1
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - VALKEY_URL
+      - SESSION_PUBLIC_KEYS
+      - INTERNAL_AUTH_PUBLIC_KEYS
+      - INTERNAL_AUTH_SIGNING_KEY
+      - INTERNAL_AUTH_KID
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+    extraEnv: {}
+
+  realtime:
+    protocol: http
+    port: 4205
+    replicas: 1
+    terminationGracePeriodSeconds: 60
+    secretKeys:
+      - VALKEY_URL
+      - SESSION_PUBLIC_KEYS
+      - INTERNAL_AUTH_PUBLIC_KEYS
+      - INTERNAL_AUTH_SIGNING_KEY
+      - INTERNAL_AUTH_KID
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 10
+    extraEnv: {}
+
+  svc-identity:
+    protocol: grpc
+    port: 4201
+    replicas: 1
+    provision: true
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - SVC_IDENTITY_DATABASE_URL
+      - VALKEY_URL
+      - INTERNAL_AUTH_PUBLIC_KEYS
+      - INTERNAL_AUTH_SIGNING_KEY
+      - INTERNAL_AUTH_KID
+      - OTP_HMAC_KEY
+      - SESSION_SIGNING_KEY
+      - SESSION_KID
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        cpu: 500m
+        memory: 384Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+    extraEnv: {}
+
+  svc-keys:
+    protocol: grpc
+    port: 4202
+    replicas: 1
+    provision: true
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - SVC_KEYS_DATABASE_URL
+      - VALKEY_URL
+      - INTERNAL_AUTH_PUBLIC_KEYS
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        cpu: 500m
+        memory: 384Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+    extraEnv: {}
+
+  svc-contacts:
+    protocol: grpc
+    port: 4203
+    replicas: 1
+    provision: true
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - SVC_CONTACTS_DATABASE_URL
+      - VALKEY_URL
+      - INTERNAL_AUTH_PUBLIC_KEYS
+      - INTERNAL_AUTH_SIGNING_KEY
+      - INTERNAL_AUTH_KID
+      - OPRF_SERVER_KEY
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        cpu: 500m
+        memory: 384Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+    extraEnv: {}
+
+  svc-messaging:
+    protocol: grpc
+    port: 4204
+    replicas: 1
+    provision: true
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - SVC_MESSAGING_DATABASE_URL
+      - VALKEY_URL
+      - INTERNAL_AUTH_PUBLIC_KEYS
+    resources:
+      requests:
+        cpu: 150m
+        memory: 256Mi
+      limits:
+        cpu: 750m
+        memory: 512Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 8
+    extraEnv: {}
+
+  svc-media:
+    protocol: grpc
+    port: 4206
+    replicas: 1
+    provision: true
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - SVC_MEDIA_DATABASE_URL
+      - VALKEY_URL
+      - INTERNAL_AUTH_PUBLIC_KEYS
+      - INTERNAL_AUTH_SIGNING_KEY
+      - INTERNAL_AUTH_KID
+      - S3_ACCESS_KEY
+      - S3_SECRET_KEY
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        cpu: 500m
+        memory: 384Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+    extraEnv: {}
+
+  svc-calls:
+    protocol: grpc
+    port: 4207
+    replicas: 1
+    provision: true
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - SVC_CALLS_DATABASE_URL
+      - VALKEY_URL
+      - INTERNAL_AUTH_PUBLIC_KEYS
+      - INTERNAL_AUTH_SIGNING_KEY
+      - INTERNAL_AUTH_KID
+      - LIVEKIT_API_KEY
+      - LIVEKIT_API_SECRET
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        cpu: 500m
+        memory: 384Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+    extraEnv: {}
+
+  svc-notifications:
+    protocol: grpc
+    port: 4208
+    replicas: 1
+    provision: true
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - SVC_NOTIFICATIONS_DATABASE_URL
+      - INTERNAL_AUTH_PUBLIC_KEYS
+    resources:
+      requests:
+        cpu: 50m
+        memory: 192Mi
+      limits:
+        cpu: 300m
+        memory: 384Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 4
+    extraEnv: {}
+
+  svc-groups:
+    protocol: grpc
+    port: 4209
+    replicas: 1
+    provision: true
+    terminationGracePeriodSeconds: 30
+    secretKeys:
+      - SVC_GROUPS_DATABASE_URL
+      - INTERNAL_AUTH_PUBLIC_KEYS
+      - INTERNAL_AUTH_SIGNING_KEY
+      - INTERNAL_AUTH_KID
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        cpu: 500m
+        memory: 384Mi
+    hpa:
+      minReplicas: 2
+      maxReplicas: 6
+    extraEnv: {}

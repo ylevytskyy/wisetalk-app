@@ -1,0 +1,127 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $root := . -}}
+# 1. Default-deny all ingress traffic to WiseTalk release pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "wisetalk.fullname" . }}-default-deny-ingress
+  labels:
+    {{- include "wisetalk.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "wisetalk.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes:
+    - Ingress
+  ingress: []
+---
+# 2. Allow Ingress controller traffic to `edge` (REST HTTP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "wisetalk.serviceName" (dict "root" . "component" "edge") }}-ingress
+  labels:
+    {{- include "wisetalk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: edge
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "wisetalk.componentSelectorLabels" (dict "root" . "component" "edge") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - {{- if or .Values.networkPolicy.ingressNamespaceSelector .Values.networkPolicy.ingressPodSelector }}
+      from:
+        - {{- with .Values.networkPolicy.ingressNamespaceSelector }}
+          namespaceSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.networkPolicy.ingressPodSelector }}
+          podSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.services.edge.port }}
+---
+# 3. Allow Ingress controller and `edge` traffic to `realtime` (WebSocket + HTTP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "wisetalk.serviceName" (dict "root" . "component" "realtime") }}-ingress
+  labels:
+    {{- include "wisetalk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: realtime
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "wisetalk.componentSelectorLabels" (dict "root" . "component" "realtime") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - {{- if or .Values.networkPolicy.ingressNamespaceSelector .Values.networkPolicy.ingressPodSelector }}
+      from:
+        - {{- with .Values.networkPolicy.ingressNamespaceSelector }}
+          namespaceSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.networkPolicy.ingressPodSelector }}
+          podSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        - podSelector:
+            matchLabels:
+              {{- include "wisetalk.componentSelectorLabels" (dict "root" . "component" "edge") | nindent 14 }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.services.realtime.port }}
+{{- /*
+4. Explicit per-service gRPC allow rules matching WiseTalk's internal call graph:
+   - edge -> all 8 svc-*
+   - realtime -> svc-messaging
+   - svc-identity <-> svc-contacts
+   - svc-media -> svc-messaging
+   - svc-calls -> svc-messaging, svc-notifications
+   - svc-groups -> svc-messaging, svc-identity, svc-calls
+*/ -}}
+{{- $callers := dict
+  "svc-identity" (list "edge" "svc-contacts" "svc-groups")
+  "svc-keys" (list "edge")
+  "svc-contacts" (list "edge" "svc-identity")
+  "svc-messaging" (list "edge" "realtime" "svc-media" "svc-calls" "svc-groups")
+  "svc-media" (list "edge")
+  "svc-calls" (list "edge" "svc-groups")
+  "svc-notifications" (list "edge" "svc-calls")
+  "svc-groups" (list "edge")
+-}}
+{{- range $target, $allowedCallers := $callers }}
+{{- $svc := index $root.Values.services $target }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "wisetalk.serviceName" (dict "root" $root "component" $target) }}-ingress
+  labels:
+    {{- include "wisetalk.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $target }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "wisetalk.componentSelectorLabels" (dict "root" $root "component" $target) | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- range $caller := $allowedCallers }}
+        - podSelector:
+            matchLabels:
+              {{- include "wisetalk.componentSelectorLabels" (dict "root" $root "component" $caller) | nindent 14 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $svc.port }}
+{{- end }}
+{{- end }}

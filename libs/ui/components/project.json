@@ -1,0 +1,16 @@
+{
+  "name": "ui-components",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "libs/ui/components/src",
+  "projectType": "library",
+  "tags": ["type:ui", "scope:client"],
+  "targets": {
+    "lint": {
+      "executor": "@nx/eslint:lint",
+      "options": { "format": "tools/ui-lint/src/count-formatter.mjs" }
+    },
+    "test": { "executor": "nx:run-commands", "options": { "command": "pnpm exec jest", "cwd": "libs/ui/components" } },
+    "typecheck": { "executor": "nx:run-commands", "options": { "command": "pnpm exec tsc -p tsconfig.json", "cwd": "libs/ui/components" } },
+    "build": { "executor": "nx:noop", "dependsOn": ["typecheck"] }
+  }
+}

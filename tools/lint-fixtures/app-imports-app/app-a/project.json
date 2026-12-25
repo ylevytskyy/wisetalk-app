@@ -1,0 +1,7 @@
+{
+  "name": "fixture-app-a",
+  "sourceRoot": "tools/lint-fixtures/app-imports-app/app-a/src",
+  "projectType": "application",
+  "tags": ["type:app","scope:client"],
+  "targets": {}
+}

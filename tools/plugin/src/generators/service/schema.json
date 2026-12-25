@@ -1,0 +1,18 @@
+{
+  "$schema": "http://json-schema.org/schema",
+  "$id": "WisetalkService",
+  "title": "Service generator",
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "Project name: svc-<domain> (lowercase letters, digits, single hyphens). The domain part names the Postgres schema; svc_<domain> is the role.",
+      "$default": { "$source": "argv", "index": 0 }
+    },
+    "grpcPort": {
+      "type": "number",
+      "description": "gRPC port. Default: derived from the name in 4200-4999; never in the stack block 4100-4119."
+    }
+  },
+  "required": ["name"]
+}

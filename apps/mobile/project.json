@@ -1,0 +1,135 @@
+{
+  "name": "mobile",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/mobile/src",
+  "projectType": "application",
+  "tags": ["type:app", "scope:client"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "pnpm exec jest", "cwd": "apps/mobile" } },
+    "typecheck": { "executor": "nx:run-commands", "options": { "command": "pnpm exec tsc -p tsconfig.json", "cwd": "apps/mobile" } },
+    "build": {
+      "executor": "nx:run-commands",
+      "dependsOn": [{ "projects": ["client-crypto"], "target": "build-wasm" }],
+      "options": {
+        "command": "node scripts/copy-livekit-worker.mjs && pnpm exec expo export --platform web --output-dir ../../dist/apps/mobile && node scripts/copy-livekit-worker.mjs ../../dist/apps/mobile",
+        "cwd": "apps/mobile"
+      }
+    },
+    "start": { "executor": "nx:run-commands", "continuous": true, "options": { "command": "pnpm exec expo start --port 8107", "cwd": "apps/mobile" } },
+    "prebuild": { "executor": "nx:run-commands", "cache": false, "options": { "command": "pnpm exec expo prebuild --no-install", "cwd": "apps/mobile" } },
+    "prebuild-check": { "executor": "nx:run-commands", "cache": false, "options": { "command": "node scripts/prebuild-check.js", "cwd": "apps/mobile" } },
+    "signup-e2e": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": ["build", { "projects": ["edge"], "target": "build" }, { "projects": ["svc-identity"], "target": "build" }, { "projects": ["svc-keys"], "target": "build" }],
+      "options": { "command": "pnpm exec playwright test --config e2e/signup.config.ts", "cwd": "apps/mobile" }
+    },
+    "chat-e2e": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "build",
+        { "projects": ["edge"], "target": "build" },
+        { "projects": ["svc-identity"], "target": "build" },
+        { "projects": ["svc-keys"], "target": "build" },
+        { "projects": ["svc-contacts"], "target": "build" },
+        { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["realtime"], "target": "build" }
+      ],
+      "options": { "command": "pnpm exec playwright test --config e2e/chat.config.ts", "cwd": "apps/mobile" }
+    },
+    "media-e2e": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "build",
+        { "projects": ["edge"], "target": "build" },
+        { "projects": ["svc-identity"], "target": "build" },
+        { "projects": ["svc-keys"], "target": "build" },
+        { "projects": ["svc-contacts"], "target": "build" },
+        { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["svc-media"], "target": "build" },
+        { "projects": ["realtime"], "target": "build" }
+      ],
+      "options": { "command": "pnpm exec playwright test --config e2e/media.config.ts", "cwd": "apps/mobile" }
+    },
+    "calls-e2e": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "build",
+        { "projects": ["edge"], "target": "build" },
+        { "projects": ["svc-identity"], "target": "build" },
+        { "projects": ["svc-keys"], "target": "build" },
+        { "projects": ["svc-contacts"], "target": "build" },
+        { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["svc-media"], "target": "build" },
+        { "projects": ["svc-calls"], "target": "build" },
+        { "projects": ["svc-notifications"], "target": "build" },
+        { "projects": ["realtime"], "target": "build" }
+      ],
+      "options": { "command": "pnpm exec playwright test --config e2e/calls.config.ts", "cwd": "apps/mobile" }
+    },
+    "groups-e2e": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "build",
+        { "projects": ["edge"], "target": "build" },
+        { "projects": ["svc-identity"], "target": "build" },
+        { "projects": ["svc-keys"], "target": "build" },
+        { "projects": ["svc-contacts"], "target": "build" },
+        { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["svc-media"], "target": "build" },
+        { "projects": ["svc-calls"], "target": "build" },
+        { "projects": ["svc-notifications"], "target": "build" },
+        { "projects": ["svc-groups"], "target": "build" },
+        { "projects": ["realtime"], "target": "build" }
+      ],
+      "options": { "command": "pnpm exec playwright test --config e2e/groups.config.ts", "cwd": "apps/mobile" }
+    },
+    "group-calls-e2e": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "build",
+        { "projects": ["edge"], "target": "build" },
+        { "projects": ["svc-identity"], "target": "build" },
+        { "projects": ["svc-keys"], "target": "build" },
+        { "projects": ["svc-contacts"], "target": "build" },
+        { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["svc-media"], "target": "build" },
+        { "projects": ["svc-calls"], "target": "build" },
+        { "projects": ["svc-notifications"], "target": "build" },
+        { "projects": ["svc-groups"], "target": "build" },
+        { "projects": ["realtime"], "target": "build" }
+      ],
+      "options": { "command": "pnpm exec playwright test --config e2e/group-calls.config.ts", "cwd": "apps/mobile" }
+    },
+    "multi-device-e2e": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "build",
+        { "projects": ["edge"], "target": "build" },
+        { "projects": ["svc-identity"], "target": "build" },
+        { "projects": ["svc-keys"], "target": "build" },
+        { "projects": ["svc-contacts"], "target": "build" },
+        { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["svc-media"], "target": "build" },
+        { "projects": ["svc-calls"], "target": "build" },
+        { "projects": ["svc-notifications"], "target": "build" },
+        { "projects": ["svc-groups"], "target": "build" },
+        { "projects": ["realtime"], "target": "build" }
+      ],
+      "options": { "command": "pnpm exec playwright test --config e2e/multi-device.config.ts", "cwd": "apps/mobile" }
+    },
+    "theme-e2e": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": ["build"],
+      "options": { "command": "pnpm exec playwright test --config e2e/playwright.config.ts", "cwd": "apps/mobile" }
+    }
+  }
+}

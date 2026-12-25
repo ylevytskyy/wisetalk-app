@@ -1,0 +1,48 @@
+{
+  "name": "@wisetalk/crypto-native",
+  "version": "0.0.0",
+  "description": "WiseTalk client crypto: the Rust core as a React Native module through uniffi-bindgen-react-native",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ylevytskyy/wisetalk-app.git",
+    "directory": "libs/client/crypto/module"
+  },
+  "homepage": "https://github.com/ylevytskyy/wisetalk-app/tree/main/libs/client/crypto/module",
+  "author": "WiseTalk",
+  "main": "src/index.ts",
+  "react-native": "src/index.ts",
+  "types": "src/index.ts",
+  "scripts": {
+    "ubrn:ios": "ubrn build ios --config ubrn.config.yaml --and-generate",
+    "ubrn:android": "ubrn build android --config ubrn.config.yaml --and-generate",
+    "ubrn:clean": "rm -rf cpp android ios *.podspec *.xcframework src/NativeCryptoNative.ts src/index.ts src/generated"
+  },
+  "dependencies": {
+    "@ubjs/core": "0.31.0-6",
+    "uniffi-bindgen-react-native": "0.31.0-6"
+  },
+  "devDependencies": {
+    "react": "19.2.3",
+    "react-native": "0.86.3"
+  },
+  "peerDependencies": {
+    "react": "*",
+    "react-native": "*"
+  },
+  "codegenConfig": {
+    "name": "CryptoNativeSpec",
+    "type": "all",
+    "jsSrcsDir": "src",
+    "android": {
+      "javaPackageName": "app.wisetalk.crypto"
+    }
+  },
+  "nx": {
+    "tags": [
+      "type:data",
+      "scope:client"
+    ]
+  }
+}

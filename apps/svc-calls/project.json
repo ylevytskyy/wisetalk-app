@@ -1,0 +1,19 @@
+{
+  "name": "svc-calls",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/svc-calls/src",
+  "projectType": "application",
+  "tags": ["type:app", "scope:server"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run {args.testPathPattern}", "testPathPattern": "", "forwardAllArgs": false, "cwd": "apps/svc-calls" } },
+    "typecheck": { "executor": "nx:run-commands", "options": { "command": "tsc -p apps/svc-calls/tsconfig.app.json --noEmit" } },
+    "build": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["typecheck"],
+      "options": { "command": "node tools/scripts/build-app.mjs apps/svc-calls src/main.ts src/provision.ts --copy migrations" }
+    },
+    "provision": { "executor": "nx:run-commands", "dependsOn": ["build"], "options": { "command": "node dist/apps/svc-calls/provision.mjs" } },
+    "serve": { "executor": "nx:run-commands", "dependsOn": ["build"], "options": { "command": "node dist/apps/svc-calls/main.mjs" } }
+  }
+}

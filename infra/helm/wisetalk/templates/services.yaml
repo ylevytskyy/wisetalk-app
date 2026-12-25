@@ -1,0 +1,21 @@
+{{- $root := . -}}
+{{- range $name, $svc := .Values.services }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "wisetalk.serviceName" (dict "root" $root "component" $name) }}
+  labels:
+    {{- include "wisetalk.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "wisetalk.componentSelectorLabels" (dict "root" $root "component" $name) | nindent 4 }}
+  ports:
+    - name: {{ if eq $svc.protocol "http" }}http{{ else }}grpc{{ end }}
+      port: {{ $svc.port }}
+      targetPort: {{ if eq $svc.protocol "http" }}http{{ else }}grpc{{ end }}
+      protocol: TCP
+      appProtocol: {{ if eq $svc.protocol "http" }}http{{ else }}grpc{{ end }}
+{{- end }}

@@ -1,0 +1,50 @@
+{{- $root := . -}}
+{{- if .Values.hpa.enabled }}
+{{- range $name, $svc := .Values.services }}
+{{- $svcHpa := $svc.hpa | default dict }}
+{{- if ne (toString (default "true" $svcHpa.enabled)) "false" }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "wisetalk.serviceName" (dict "root" $root "component" $name) }}
+  labels:
+    {{- include "wisetalk.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "wisetalk.serviceName" (dict "root" $root "component" $name) }}
+  minReplicas: {{ $svcHpa.minReplicas | default ($svc.replicas | default 2) }}
+  maxReplicas: {{ $svcHpa.maxReplicas | default 6 }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $svcHpa.targetCPUUtilizationPercentage | default $root.Values.hpa.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.pdb.enabled }}
+{{- range $name, $svc := .Values.services }}
+{{- $svcPdb := $svc.pdb | default dict }}
+{{- if ne (toString (default "true" $svcPdb.enabled)) "false" }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "wisetalk.serviceName" (dict "root" $root "component" $name) }}
+  labels:
+    {{- include "wisetalk.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  minAvailable: {{ $svcPdb.minAvailable | default $root.Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "wisetalk.componentSelectorLabels" (dict "root" $root "component" $name) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}

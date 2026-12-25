@@ -1,0 +1,16 @@
+{
+  "name": "@wisetalk/ui-tokens",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "devDependencies": {
+    "@react-native/jest-preset": "0.86.3",
+    "@types/jest": "29.5.14",
+    "@types/react": "~19.2.2",
+    "jest": "29.7.0",
+    "jest-expo": "~57.0.5",
+    "react": "19.2.3",
+    "react-native": "0.86.3",
+    "typescript": "5.9.3"
+  }
+}

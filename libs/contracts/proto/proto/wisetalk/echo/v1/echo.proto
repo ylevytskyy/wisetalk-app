@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package wisetalk.echo.v1;
+
+// EchoService is the M1 reference service: it proves edge -> gRPC -> service DB.
+service EchoService {
+  // CreateEcho stores the text in the service's own schema and returns the row id.
+  rpc CreateEcho(CreateEchoRequest) returns (CreateEchoResponse);
+}
+
+message CreateEchoRequest {
+  string text = 1;
+}
+
+message CreateEchoResponse {
+  // Row id (uuid) in echo.echo.
+  string id = 1;
+}

@@ -1,0 +1,4 @@
+.expo/
+# Continuous native generation: ios/ and android/ are prebuild output, never committed.
+/ios/
+/android/

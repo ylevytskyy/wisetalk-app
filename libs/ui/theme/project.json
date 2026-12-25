@@ -1,0 +1,13 @@
+{
+  "name": "ui-theme",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "libs/ui/theme/src",
+  "projectType": "library",
+  "tags": ["type:ui", "scope:client"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "pnpm exec jest", "cwd": "libs/ui/theme" } },
+    "typecheck": { "executor": "nx:run-commands", "options": { "command": "pnpm exec tsc -p tsconfig.json", "cwd": "libs/ui/theme" } },
+    "build": { "executor": "nx:noop", "dependsOn": ["typecheck"] }
+  }
+}

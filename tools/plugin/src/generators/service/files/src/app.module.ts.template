@@ -1,0 +1,39 @@
+import { Module, type DynamicModule, type Provider } from '@nestjs/common';
+import { GRPC_SERVER_OPTIONS, GrpcServerHost } from '@wisetalk/server-grpc';
+import { createKafkaPublisher, OutboxRelay, type KafkaPublisher } from '@wisetalk/server-kafka';
+import { APP_CONFIG, <%= className %>Database, type AppConfig } from './<%= fileName %>.database';
+import { <%= className %>Messaging, KAFKA_PUBLISHER } from './<%= fileName %>.messaging';
+import { SCHEMA } from './schema';
+
+/** gRPC server (with the standard health service), service database, outbox relay. Register your gRPC services on `GrpcServerHost` from a provider's `onModuleInit`. */
+@Module({})
+export class AppModule {
+  static register(config: AppConfig): DynamicModule {
+    const { kafka } = config;
+    const messaging: Provider[] =
+      kafka === undefined
+        ? []
+        : [
+            {
+              provide: KAFKA_PUBLISHER,
+              useFactory: () => createKafkaPublisher({ brokers: kafka.brokers, clientId: '<%= name %>' }),
+            },
+            {
+              provide: OutboxRelay,
+              useFactory: (d: <%= className %>Database, publisher: KafkaPublisher) => new OutboxRelay({ pool: d.pool, schema: SCHEMA, publisher }),
+              inject: [<%= className %>Database, KAFKA_PUBLISHER],
+            },
+            <%= className %>Messaging,
+          ];
+    return {
+      module: AppModule,
+      providers: [
+        { provide: APP_CONFIG, useValue: config },
+        { provide: GRPC_SERVER_OPTIONS, useValue: { address: config.grpcAddress } },
+        <%= className %>Database,
+        GrpcServerHost,
+        ...messaging,
+      ],
+    };
+  }
+}

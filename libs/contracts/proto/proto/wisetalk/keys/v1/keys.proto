@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package wisetalk.keys.v1;
+
+// KeysService stores MLS KeyPackages per Device and hands them out. It never parses MLS: a package is opaque bytes.
+// Failures carry a code in the status details: INVALID_ENVELOPE (INVALID_ARGUMENT), INVALID_SIGNATURE
+// (PERMISSION_DENIED), POOL_FULL (FAILED_PRECONDITION), NO_KEY_PACKAGE (NOT_FOUND), RATE_LIMITED (RESOURCE_EXHAUSTED).
+service KeysService {
+  // PublishKeyPackages verifies the envelope signature against the Device's identity public key and adds the
+  // one-time packages to the Device's pool (at most 100 live) and replaces its last-resort package.
+  rpc PublishKeyPackages(PublishKeyPackagesRequest) returns (PublishKeyPackagesResponse);
+
+  // ClaimKeyPackage issues one one-time package, each at most once. Only when the pool is empty it serves the
+  // last-resort package, which stays. At most 20 claims per target Device per hour (RATE_LIMITED).
+  rpc ClaimKeyPackage(ClaimKeyPackageRequest) returns (ClaimKeyPackageResponse);
+
+  // CountKeyPackages reports the live one-time packages (clients refill below 25).
+  rpc CountKeyPackages(CountKeyPackagesRequest) returns (CountKeyPackagesResponse);
+}
+
+// The publish envelope of the client (fixture libs/client/crypto/fixtures/README.md): signature =
+// Ed25519(identity key, utf8(device_id) || SHA-256(frame(p0) || ... || frame(pn) || frame(last_resort))),
+// frame(b) = u32_big_endian(len(b)) || b.
+message PublishEnvelope {
+  string device_id = 1;
+  // TLS-serialized MLS KeyPackages (RFC 9420 section 10.1), opaque to the server.
+  repeated bytes packages = 2;
+  bytes last_resort = 3;
+  // 64 bytes.
+  bytes signature = 4;
+}
+
+message PublishKeyPackagesRequest {
+  PublishEnvelope envelope = 1;
+  // Raw 32-byte Ed25519 public key registered for envelope.device_id. The internal caller reads it from the
+  // identity service; this service has no access to identity data and trusts only callers with an internal token.
+  bytes identity_public_key = 2;
+}
+
+message PublishKeyPackagesResponse {
+  // Live one-time packages after the publish.
+  uint32 available = 1;
+}
+
+message ClaimKeyPackageRequest {
+  string device_id = 1;
+}
+
+message ClaimKeyPackageResponse {
+  bytes package = 1;
+  // True when the pool was empty and the last-resort package was served.
+  bool last_resort = 2;
+}
+
+message CountKeyPackagesRequest {
+  string device_id = 1;
+}
+
+message CountKeyPackagesResponse {
+  uint32 available = 1;
+  // Whether a live last-resort package is held.
+  bool has_last_resort = 2;
+}

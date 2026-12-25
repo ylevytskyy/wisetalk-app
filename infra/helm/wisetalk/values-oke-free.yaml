@@ -1,0 +1,115 @@
+# Oracle OKE Always Free Arm profile (ADR 0006: 2 OCPU / 12 GB RAM).
+# Total service requests: ~650m CPU / ~1.6 GiB RAM (limits ~2.4 CPU / ~3.3 GiB RAM),
+# leaving headroom for in-cluster Redpanda, Valkey, Ingress, and kube-system.
+
+config:
+  DB_POOL_MAX: "10"
+  WS_MAX_CONNECTIONS: "2000"
+  WS_MAX_CONNECTIONS_PER_IP: "200"
+
+hpa:
+  enabled: false
+
+pdb:
+  enabled: false
+
+services:
+  edge:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 75m
+        memory: 192Mi
+      limits:
+        cpu: 300m
+        memory: 384Mi
+
+  realtime:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 400m
+        memory: 512Mi
+
+  svc-identity:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+
+  svc-keys:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+
+  svc-contacts:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+
+  svc-messaging:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 400m
+        memory: 512Mi
+
+  svc-media:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+
+  svc-calls:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+
+  svc-notifications:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 150m
+        memory: 256Mi
+
+  svc-groups:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi

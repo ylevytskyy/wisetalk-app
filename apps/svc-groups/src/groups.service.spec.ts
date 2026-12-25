@@ -1,0 +1,1052 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ClosingPool, provisionServiceSchema, runMigrations } from '@wisetalk/server-kernel';
+import { startPostgres, type TestPostgres } from '@wisetalk/server-testing';
+import { GroupsError, MAX_GROUP_ACCOUNTS, MAX_GROUP_DEVICES, MAX_METADATA_BYTES } from './groups.errors';
+import { GroupsService } from './groups.service';
+import type { GroupsIdentityGateway, IdentityDeviceInfo } from './identity.client';
+import type { GroupsMessagingGateway, MessagingDeviceInput } from './messaging.client';
+import { SCHEMA } from './schema';
+
+const migrationsFolder = new URL('../migrations', import.meta.url).pathname;
+const ROLE_PASSWORD = 'test-only-password';
+
+interface FakeConversation {
+  epoch: number;
+  members: Map<string, string>; // deviceId -> accountId
+}
+
+class FakeMessagingGateway implements GroupsMessagingGateway {
+  readonly conversations = new Map<string, FakeConversation>();
+  readonly commits: Array<{ conversationId: string; envelopeId: string; expectedEpoch: number; addMembers: MessagingDeviceInput[]; removeDeviceIds: string[] }> = [];
+
+  async createGroupConversation(input: {
+    conversationId: string;
+    creatorAccountId: string;
+    creatorDeviceId: string;
+    initialEpoch: number;
+    members: MessagingDeviceInput[];
+  }): Promise<{ conversationId: string; epoch: number }> {
+    if (this.conversations.has(input.conversationId)) throw new GroupsError('GROUP_EXISTS');
+    const members = new Map<string, string>();
+    members.set(input.creatorDeviceId, input.creatorAccountId);
+    for (const m of input.members) members.set(m.deviceId, m.accountId);
+    this.conversations.set(input.conversationId, { epoch: input.initialEpoch, members });
+    return { conversationId: input.conversationId, epoch: input.initialEpoch };
+  }
+
+  async submitGroupCommit(input: {
+    conversationId: string;
+    senderDeviceId: string;
+    expectedEpoch: number;
+    envelopeId: string;
+    addMembers: MessagingDeviceInput[];
+    removeDeviceIds: string[];
+  }): Promise<{ conversationId: string; epoch: number; deliveredCount: number }> {
+    const conv = this.conversations.get(input.conversationId);
+    if (!conv) throw new GroupsError('GROUP_NOT_FOUND');
+    if (conv.epoch !== input.expectedEpoch) throw new GroupsError('EPOCH_CONFLICT');
+    conv.epoch += 1;
+    for (const m of input.addMembers) conv.members.set(m.deviceId, m.accountId);
+    for (const d of input.removeDeviceIds) conv.members.delete(d);
+    this.commits.push({
+      conversationId: input.conversationId,
+      envelopeId: input.envelopeId,
+      expectedEpoch: input.expectedEpoch,
+      addMembers: input.addMembers,
+      removeDeviceIds: input.removeDeviceIds,
+    });
+    return { conversationId: input.conversationId, epoch: conv.epoch, deliveredCount: conv.members.size };
+  }
+
+  async listConversationMembers(conversationId: string): Promise<MessagingDeviceInput[]> {
+    const conv = this.conversations.get(conversationId);
+    if (!conv) throw new GroupsError('GROUP_NOT_FOUND');
+    return [...conv.members.entries()].map(([deviceId, accountId]) => ({ deviceId, accountId }));
+  }
+}
+
+class FakeIdentityGateway implements GroupsIdentityGateway {
+  readonly devices = new Map<string, IdentityDeviceInfo[]>();
+
+  register(accountId: string, deviceId: string, key = randomBytes(32)): Buffer {
+    const list = this.devices.get(accountId) ?? [];
+    list.push({ deviceId, identityPublicKey: key });
+    this.devices.set(accountId, list);
+    return key;
+  }
+
+  async listAccountDevicesWithKeys(accountIds: string[]): Promise<Map<string, IdentityDeviceInfo[]>> {
+    const out = new Map<string, IdentityDeviceInfo[]>();
+    for (const id of accountIds) {
+      out.set(id, this.devices.get(id) ?? []);
+    }
+    return out;
+  }
+}
+
+describe('GroupsService (Testcontainers Postgres)', () => {
+  let pg: TestPostgres;
+  let pool: ClosingPool;
+  let messaging: FakeMessagingGateway;
+  let identity: FakeIdentityGateway;
+  let nowMs: number;
+  let service: GroupsService;
+
+  beforeAll(async () => {
+    pg = await startPostgres();
+    await provisionServiceSchema(pg.admin, { schema: SCHEMA, role: 'svc_groups', password: ROLE_PASSWORD });
+    pool = new ClosingPool({ connectionString: pg.urlFor('svc_groups', ROLE_PASSWORD) });
+    await runMigrations(pool, { migrationsFolder, schema: SCHEMA });
+  });
+
+  beforeEach(async () => {
+    await pool.query('TRUNCATE groups.commit_idempotency, groups.invites, groups.members, groups.groups CASCADE');
+    messaging = new FakeMessagingGateway();
+    identity = new FakeIdentityGateway();
+    nowMs = 1_700_000_000_000;
+    service = new GroupsService({ pool, messaging, identity, now: () => nowMs });
+  });
+
+  afterAll(async () => {
+    await pool?.end();
+    await pg?.stop();
+  });
+
+  it('creates a group, enriches member devices with 32-byte identity keys, and lists groups per account', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const aliceKey = identity.register(alice, aliceDev);
+    const bobKey = identity.register(bob, bobDev);
+    const convId = randomUUID();
+
+    const created = await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [
+        { accountId: alice, deviceId: aliceDev },
+        { accountId: bob, deviceId: bobDev },
+      ],
+      welcomes: [{ envelopeId: 'w-bob', recipientDeviceId: bobDev, payload: Buffer.from('welcome-bob') }],
+      encryptedMetadata: Buffer.from('opaque-meta-v1'),
+      groupInfo: Buffer.from('group-info-e1'),
+    });
+
+    expect(created.conversationId).toBe(convId);
+    expect(created.epoch).toBe(1);
+    expect(created.metaVersion).toBe(1);
+    expect(created.closed).toBe(false);
+    expect(created.members).toHaveLength(2);
+    expect(created.members.find((m) => m.accountId === alice)).toMatchObject({
+      role: 'ADMIN',
+      devices: [{ deviceId: aliceDev, identityPublicKey: aliceKey }],
+    });
+    expect(created.members.find((m) => m.accountId === bob)).toMatchObject({
+      role: 'MEMBER',
+      devices: [{ deviceId: bobDev, identityPublicKey: bobKey }],
+    });
+
+    const bobGroups = await service.listMyGroups(bob);
+    expect(bobGroups).toHaveLength(1);
+    expect(bobGroups[0]).toMatchObject({
+      conversationId: convId,
+      epoch: 1,
+      metaVersion: 1,
+      memberCount: 2,
+      myRole: 'MEMBER',
+      closed: false,
+    });
+  });
+
+  it('makes the group readable by invited members before their Welcome envelopes are delivered', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    identity.register(alice, aliceDev);
+    identity.register(bob, bobDev);
+    const convId = randomUUID();
+
+    // svc-messaging pushes the Welcome to Bob's device before createGroupConversation returns,
+    // so Bob's client can call GET /v1/groups/:id at that moment.
+    let seenByBob: Awaited<ReturnType<GroupsService['getGroup']>> | undefined;
+    let errorSeenByBob: unknown;
+    const deliver = messaging.createGroupConversation.bind(messaging);
+    messaging.createGroupConversation = async (input) => {
+      const res = await deliver(input);
+      try {
+        seenByBob = await service.getGroup(convId, bob);
+      } catch (err) {
+        errorSeenByBob = err;
+      }
+      return res;
+    };
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [{ accountId: bob, deviceId: bobDev }],
+      welcomes: [{ envelopeId: 'w-bob', recipientDeviceId: bobDev, payload: Buffer.from('welcome-bob') }],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi'),
+    });
+
+    expect(errorSeenByBob).toBeUndefined();
+    expect(seenByBob?.conversationId).toBe(convId);
+    expect(seenByBob?.members.map((m) => m.accountId).sort()).toEqual([alice, bob].sort());
+  });
+
+  it('leaves no group behind when svc-messaging definitively rejects the conversation, so the same id can be created again', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const convId = randomUUID();
+    const input = {
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [{ accountId: bob, deviceId: bobDev }],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi'),
+    };
+
+    const deliver = messaging.createGroupConversation.bind(messaging);
+    messaging.createGroupConversation = async () => {
+      throw new GroupsError('INVALID_REQUEST');
+    };
+    await expect(service.createGroup(input)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+    await expect(service.getGroup(convId, alice)).rejects.toMatchObject({ code: 'GROUP_NOT_FOUND' });
+    expect(await service.listMyGroups(bob)).toEqual([]);
+
+    messaging.createGroupConversation = deliver;
+    const created = await service.createGroup(input);
+    expect(created.conversationId).toBe(convId);
+  });
+
+  it('keeps the group when the svc-messaging outcome is unknown, since the Welcomes may already be delivered', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const convId = randomUUID();
+
+    // A deadline or a failed push after svc-messaging committed reaches svc-groups as an unmapped error.
+    const deliver = messaging.createGroupConversation.bind(messaging);
+    messaging.createGroupConversation = async (input) => {
+      await deliver(input);
+      throw Object.assign(new Error('4 DEADLINE_EXCEEDED: Deadline exceeded'), { code: 4 });
+    };
+
+    await expect(
+      service.createGroup({
+        conversationId: convId,
+        creatorAccountId: alice,
+        creatorDeviceId: aliceDev,
+        initialEpoch: 1,
+        members: [{ accountId: bob, deviceId: bobDev }],
+        welcomes: [{ envelopeId: 'w-bob', recipientDeviceId: bobDev, payload: Buffer.from('welcome-bob') }],
+        encryptedMetadata: Buffer.from('meta'),
+        groupInfo: Buffer.from('gi'),
+      }),
+    ).rejects.toThrow('DEADLINE_EXCEEDED');
+
+    const seenByBob = await service.getGroup(convId, bob);
+    expect(seenByBob.members.map((m) => m.accountId).sort()).toEqual([alice, bob].sort());
+  });
+
+  it('rejects non-Admin mutations with ADMIN_REQUIRED and non-members with NOT_A_MEMBER', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const charlie = randomUUID();
+    const charlieDev = randomUUID();
+    const convId = randomUUID();
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [{ accountId: bob, deviceId: bobDev }],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi'),
+    });
+
+    await expect(
+      service.addMembers({
+        conversationId: convId,
+        actorAccountId: bob,
+        actorDeviceId: bobDev,
+        expectedEpoch: 1,
+        envelopeId: 'e1',
+        commitPayload: Buffer.from('c'),
+        welcomes: [],
+        addMembers: [{ accountId: charlie, deviceId: charlieDev }],
+        groupInfo: Buffer.from('gi2'),
+      }),
+    ).rejects.toMatchObject({ code: 'ADMIN_REQUIRED' });
+
+    await expect(
+      service.removeMember({
+        conversationId: convId,
+        actorAccountId: bob,
+        actorDeviceId: bobDev,
+        targetAccountId: alice,
+        expectedEpoch: 1,
+        envelopeId: 'e2',
+        commitPayload: Buffer.from('c'),
+        removeDeviceIds: [aliceDev],
+        groupInfo: Buffer.from('gi2'),
+      }),
+    ).rejects.toMatchObject({ code: 'ADMIN_REQUIRED' });
+
+    await expect(
+      service.updateMemberRole({
+        conversationId: convId,
+        actorAccountId: bob,
+        targetAccountId: bob,
+        role: 'ADMIN',
+      }),
+    ).rejects.toMatchObject({ code: 'ADMIN_REQUIRED' });
+
+    await expect(
+      service.updateGroupMetadata({
+        conversationId: convId,
+        actorAccountId: bob,
+        expectedMetaVersion: 1,
+        encryptedMetadata: Buffer.from('new-meta'),
+      }),
+    ).rejects.toMatchObject({ code: 'ADMIN_REQUIRED' });
+
+    await expect(
+      service.createInviteLink({
+        conversationId: convId,
+        actorAccountId: bob,
+        expiresAtMs: 0,
+        maxUses: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'ADMIN_REQUIRED' });
+
+    await expect(service.getGroup(convId, charlie)).rejects.toMatchObject({ code: 'NOT_A_MEMBER' });
+  });
+
+  it('enforces 256-Account and 1,280-Device caps with GROUP_SIZE_LIMIT', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+
+    // 257 accounts -> GROUP_SIZE_LIMIT
+    const tooManyAccounts: MessagingDeviceInput[] = Array.from({ length: MAX_GROUP_ACCOUNTS }, (_, i) => ({
+      accountId: `acc-${i}`,
+      deviceId: `dev-${i}`,
+    }));
+    await expect(
+      service.createGroup({
+        conversationId: randomUUID(),
+        creatorAccountId: alice,
+        creatorDeviceId: aliceDev,
+        initialEpoch: 1,
+        members: tooManyAccounts,
+        welcomes: [],
+        encryptedMetadata: Buffer.from('meta'),
+        groupInfo: Buffer.from('gi'),
+      }),
+    ).rejects.toMatchObject({ code: 'GROUP_SIZE_LIMIT' });
+
+    // 1,281 devices across 256 accounts -> GROUP_SIZE_LIMIT
+    const tooManyDevices: MessagingDeviceInput[] = Array.from({ length: MAX_GROUP_DEVICES }, (_, i) => ({
+      accountId: `acc-${i % 255}`,
+      deviceId: `dev-${i}`,
+    }));
+    await expect(
+      service.createGroup({
+        conversationId: randomUUID(),
+        creatorAccountId: alice,
+        creatorDeviceId: aliceDev,
+        initialEpoch: 1,
+        members: tooManyDevices,
+        welcomes: [],
+        encryptedMetadata: Buffer.from('meta'),
+        groupInfo: Buffer.from('gi'),
+      }),
+    ).rejects.toMatchObject({ code: 'GROUP_SIZE_LIMIT' });
+  });
+
+  it('auto-promotes the longest-standing remaining MEMBER when the last Admin leaves, and closes the group when 0 remain', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const charlie = randomUUID();
+    const charlieDev = randomUUID();
+    const convId = randomUUID();
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [{ accountId: bob, deviceId: bobDev }],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi1'),
+    });
+
+    // Charlie joins 10 seconds after Bob.
+    nowMs += 10_000;
+    await service.addMembers({
+      conversationId: convId,
+      actorAccountId: alice,
+      actorDeviceId: aliceDev,
+      expectedEpoch: 1,
+      envelopeId: 'add-charlie',
+      commitPayload: Buffer.from('c-add'),
+      welcomes: [],
+      addMembers: [{ accountId: charlie, deviceId: charlieDev }],
+      groupInfo: Buffer.from('gi2'),
+    });
+
+    // Alice (sole Admin) leaves -> Bob (longest-standing) promoted to ADMIN.
+    nowMs += 5_000;
+    const leaveAlice = await service.leaveGroup({
+      conversationId: convId,
+      actorAccountId: alice,
+      actorDeviceId: aliceDev,
+      expectedEpoch: 2,
+      envelopeId: 'leave-alice',
+      commitPayload: Buffer.from('c-leave-a'),
+      removeDeviceIds: [aliceDev],
+      groupInfo: Buffer.from('gi3'),
+    });
+    expect(leaveAlice).toMatchObject({
+      conversationId: convId,
+      epoch: 3,
+      promotedAdminAccountId: bob,
+      groupClosed: false,
+    });
+
+    const details = await service.getGroup(convId, bob);
+    expect(details.members.map((m) => [m.accountId, m.role])).toEqual([
+      [bob, 'ADMIN'],
+      [charlie, 'MEMBER'],
+    ]);
+
+    // Bob removes Charlie, then Bob leaves as last member -> group closed.
+    await service.removeMember({
+      conversationId: convId,
+      actorAccountId: bob,
+      actorDeviceId: bobDev,
+      targetAccountId: charlie,
+      expectedEpoch: 3,
+      envelopeId: 'rm-charlie',
+      commitPayload: Buffer.from('c-rm-c'),
+      removeDeviceIds: [charlieDev],
+      groupInfo: Buffer.from('gi4'),
+    });
+
+    const leaveBob = await service.leaveGroup({
+      conversationId: convId,
+      actorAccountId: bob,
+      actorDeviceId: bobDev,
+      expectedEpoch: 4,
+      envelopeId: 'leave-bob',
+      commitPayload: Buffer.from('c-leave-b'),
+      removeDeviceIds: [bobDev],
+      groupInfo: Buffer.from('gi5'),
+    });
+    expect(leaveBob.groupClosed).toBe(true);
+    expect(leaveBob.promotedAdminAccountId).toBe('');
+  });
+
+  it('prevents EPOCH_CONFLICT from mutating groups.members and makes envelopeId retries idempotent', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const charlie = randomUUID();
+    const charlieDev = randomUUID();
+    const convId = randomUUID();
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi1'),
+    });
+
+    // First AddMembers succeeds at expectedEpoch = 1.
+    nowMs += 1_000;
+    const first = await service.addMembers({
+      conversationId: convId,
+      actorAccountId: alice,
+      actorDeviceId: aliceDev,
+      expectedEpoch: 1,
+      envelopeId: 'env-add-bob',
+      commitPayload: Buffer.from('c1'),
+      welcomes: [],
+      addMembers: [{ accountId: bob, deviceId: bobDev }],
+      groupInfo: Buffer.from('gi2'),
+    });
+    expect(first.epoch).toBe(2);
+
+    // Retry of the exact same envelopeId is idempotent.
+    const retry = await service.addMembers({
+      conversationId: convId,
+      actorAccountId: alice,
+      actorDeviceId: aliceDev,
+      expectedEpoch: 1,
+      envelopeId: 'env-add-bob',
+      commitPayload: Buffer.from('c1'),
+      welcomes: [],
+      addMembers: [{ accountId: bob, deviceId: bobDev }],
+      groupInfo: Buffer.from('gi2'),
+    });
+    expect(retry.epoch).toBe(2);
+    expect(messaging.commits).toHaveLength(1);
+
+    // Competing AddMembers at stale expectedEpoch = 1 fails with EPOCH_CONFLICT without adding Charlie.
+    await expect(
+      service.addMembers({
+        conversationId: convId,
+        actorAccountId: alice,
+        actorDeviceId: aliceDev,
+        expectedEpoch: 1,
+        envelopeId: 'env-add-charlie',
+        commitPayload: Buffer.from('c2'),
+        welcomes: [],
+        addMembers: [{ accountId: charlie, deviceId: charlieDev }],
+        groupInfo: Buffer.from('gi2b'),
+      }),
+    ).rejects.toMatchObject({ code: 'EPOCH_CONFLICT' });
+
+    const details = await service.getGroup(convId, alice);
+    expect(details.members.map((m) => m.accountId)).toEqual([alice, bob]);
+  });
+
+  it('manages invite links with SHA-256 token_hash only, External Commit join, revocation, expiry, and maxUses', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const dave = randomUUID();
+    const daveDev = randomUUID();
+    const eve = randomUUID();
+    const eveDev = randomUUID();
+    const convId = randomUUID();
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('opaque-meta'),
+      groupInfo: Buffer.from('gi-epoch-1'),
+    });
+
+    const invite = await service.createInviteLink({
+      conversationId: convId,
+      actorAccountId: alice,
+      expiresAtMs: nowMs + 60_000,
+      maxUses: 2,
+    });
+    expect(invite.token.length).toBeGreaterThan(20);
+
+    // Raw token is never stored in DB — only its SHA-256 hash.
+    const { rows } = await pool.query<{ token_hash: string }>('SELECT token_hash FROM groups.invites WHERE id = $1', [invite.inviteId]);
+    expect(rows[0]!.token_hash).toBe(createHash('sha256').update(invite.token).digest('hex'));
+    expect(rows[0]!.token_hash).not.toBe(invite.token);
+
+    // Dave previews and joins via External Commit.
+    const preview = await service.previewInviteLink({ token: invite.token, requesterAccountId: dave });
+    expect(preview).toMatchObject({
+      conversationId: convId,
+      metaVersion: 1,
+      memberCount: 1,
+      currentEpoch: 1,
+      alreadyMember: false,
+    });
+    expect(preview.groupInfo.toString('utf8')).toBe('gi-epoch-1');
+
+    const joined = await service.joinByInviteLink({
+      token: invite.token,
+      joinerAccountId: dave,
+      joinerDeviceId: daveDev,
+      expectedEpoch: 1,
+      envelopeId: 'ext-join-dave',
+      commitPayload: Buffer.from('ext-commit-dave'),
+      groupInfo: Buffer.from('gi-epoch-2'),
+    });
+    expect(joined.epoch).toBe(2);
+    expect(joined.members.find((m) => m.accountId === dave)?.role).toBe('MEMBER');
+
+    // Alice revokes invite -> Eve gets INVITE_REVOKED.
+    await service.revokeInviteLink({ conversationId: convId, actorAccountId: alice, inviteId: invite.inviteId });
+    await expect(service.previewInviteLink({ token: invite.token, requesterAccountId: eve })).rejects.toMatchObject({
+      code: 'INVITE_REVOKED',
+    });
+    await expect(
+      service.joinByInviteLink({
+        token: invite.token,
+        joinerAccountId: eve,
+        joinerDeviceId: eveDev,
+        expectedEpoch: 2,
+        envelopeId: 'ext-join-eve',
+        commitPayload: Buffer.from('ext-commit-eve'),
+        groupInfo: Buffer.from('gi-epoch-3'),
+      }),
+    ).rejects.toMatchObject({ code: 'INVITE_REVOKED' });
+
+    // Expired invite -> INVITE_EXPIRED.
+    const expiring = await service.createInviteLink({
+      conversationId: convId,
+      actorAccountId: alice,
+      expiresAtMs: nowMs + 1_000,
+      maxUses: 0,
+    });
+    nowMs += 2_000;
+    await expect(service.previewInviteLink({ token: expiring.token, requesterAccountId: eve })).rejects.toMatchObject({
+      code: 'INVITE_EXPIRED',
+    });
+
+    // Single-use invite -> INVITE_EXHAUSTED after 1 join.
+    const singleUse = await service.createInviteLink({
+      conversationId: convId,
+      actorAccountId: alice,
+      expiresAtMs: 0,
+      maxUses: 1,
+    });
+    await service.joinByInviteLink({
+      token: singleUse.token,
+      joinerAccountId: eve,
+      joinerDeviceId: eveDev,
+      expectedEpoch: 2,
+      envelopeId: 'ext-join-eve-2',
+      commitPayload: Buffer.from('ext-commit-eve-2'),
+      groupInfo: Buffer.from('gi-epoch-3'),
+    });
+    await expect(service.previewInviteLink({ token: singleUse.token, requesterAccountId: randomUUID() })).rejects.toMatchObject({
+      code: 'INVITE_EXHAUSTED',
+    });
+  });
+
+  it('enforces metadata CAS, 64 KiB cap, role demotion guard, and member self-update commits', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const convId = randomUUID();
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [{ accountId: bob, deviceId: bobDev }],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta-v1'),
+      groupInfo: Buffer.from('gi-1'),
+    });
+
+    // Sole Admin cannot demote self.
+    await expect(
+      service.updateMemberRole({ conversationId: convId, actorAccountId: alice, targetAccountId: alice, role: 'MEMBER' }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+    // Promote Bob, then demote Bob.
+    expect(
+      await service.updateMemberRole({ conversationId: convId, actorAccountId: alice, targetAccountId: bob, role: 'ADMIN' }),
+    ).toMatchObject({ targetAccountId: bob, role: 'ADMIN' });
+    expect(
+      await service.updateMemberRole({ conversationId: convId, actorAccountId: alice, targetAccountId: bob, role: 'MEMBER' }),
+    ).toMatchObject({ targetAccountId: bob, role: 'MEMBER' });
+
+    // Metadata CAS + size cap.
+    await expect(
+      service.updateGroupMetadata({
+        conversationId: convId,
+        actorAccountId: alice,
+        expectedMetaVersion: 99,
+        encryptedMetadata: Buffer.from('meta-v2'),
+      }),
+    ).rejects.toMatchObject({ code: 'META_VERSION_CONFLICT' });
+
+    await expect(
+      service.updateGroupMetadata({
+        conversationId: convId,
+        actorAccountId: alice,
+        expectedMetaVersion: 1,
+        encryptedMetadata: Buffer.alloc(MAX_METADATA_BYTES + 1, 1),
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+    expect(
+      await service.updateGroupMetadata({
+        conversationId: convId,
+        actorAccountId: alice,
+        expectedMetaVersion: 1,
+        encryptedMetadata: Buffer.from('meta-v2'),
+      }),
+    ).toEqual({ conversationId: convId, metaVersion: 2 });
+
+    // Non-Admin member can submit a self-update Commit.
+    const selfUpdate = await service.submitGroupCommit({
+      conversationId: convId,
+      actorAccountId: bob,
+      actorDeviceId: bobDev,
+      expectedEpoch: 1,
+      envelopeId: 'self-update-1',
+      commitPayload: Buffer.from('self-commit'),
+      groupInfo: Buffer.from('gi-2'),
+    });
+    expect(selfUpdate.epoch).toBe(2);
+  });
+
+  it('rejects leaveGroup and removeMember with INVALID_REQUEST when removeDeviceIds contains a device owned by another account', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const charlie = randomUUID();
+    const charlieDev = randomUUID();
+    const convId = randomUUID();
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [
+        { accountId: bob, deviceId: bobDev },
+        { accountId: charlie, deviceId: charlieDev },
+      ],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi-1'),
+    });
+
+    // Leaving MEMBER passing an Admin's deviceId must be rejected.
+    await expect(
+      service.leaveGroup({
+        conversationId: convId,
+        actorAccountId: bob,
+        actorDeviceId: bobDev,
+        expectedEpoch: 1,
+        envelopeId: 'leave-spoof-1',
+        commitPayload: Buffer.from('c'),
+        removeDeviceIds: [aliceDev],
+        groupInfo: Buffer.from('gi-2'),
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+    // Admin removeMember passing a non-target member's deviceId must be rejected.
+    await expect(
+      service.removeMember({
+        conversationId: convId,
+        actorAccountId: alice,
+        actorDeviceId: aliceDev,
+        targetAccountId: bob,
+        expectedEpoch: 1,
+        envelopeId: 'rm-spoof-1',
+        commitPayload: Buffer.from('c'),
+        removeDeviceIds: [charlieDev],
+        groupInfo: Buffer.from('gi-2'),
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+    // Admin removeMember mixing target's deviceId with Admin's own deviceId must be rejected.
+    await expect(
+      service.removeMember({
+        conversationId: convId,
+        actorAccountId: alice,
+        actorDeviceId: aliceDev,
+        targetAccountId: bob,
+        expectedEpoch: 1,
+        envelopeId: 'rm-spoof-2',
+        commitPayload: Buffer.from('c'),
+        removeDeviceIds: [bobDev, aliceDev],
+        groupInfo: Buffer.from('gi-2'),
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+    expect(messaging.commits).toHaveLength(0);
+  });
+
+  it('rolls back joinByInviteLink when the invite is concurrently revoked or exhausted before DB commit', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const dave = randomUUID();
+    const daveDev = randomUUID();
+    const eve = randomUUID();
+    const eveDev = randomUUID();
+    const convId = randomUUID();
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi-1'),
+    });
+
+    // Case 1: invite revoked mid-flight between initial check and DB transaction.
+    const revokingInvite = await service.createInviteLink({
+      conversationId: convId,
+      actorAccountId: alice,
+      expiresAtMs: 0,
+      maxUses: 1,
+    });
+
+    const origSubmit = messaging.submitGroupCommit.bind(messaging);
+    messaging.submitGroupCommit = async (input) => {
+      const res = await origSubmit(input);
+      await pool.query('UPDATE groups.invites SET revoked_at = $2 WHERE id = $1', [
+        revokingInvite.inviteId,
+        new Date(nowMs),
+      ]);
+      return res;
+    };
+
+    await expect(
+      service.joinByInviteLink({
+        token: revokingInvite.token,
+        joinerAccountId: dave,
+        joinerDeviceId: daveDev,
+        expectedEpoch: 1,
+        envelopeId: 'race-revoked-dave',
+        commitPayload: Buffer.from('ext-commit'),
+        groupInfo: Buffer.from('gi-2'),
+      }),
+    ).rejects.toMatchObject({ code: 'INVITE_REVOKED' });
+
+    await expect(service.getGroup(convId, dave)).rejects.toMatchObject({ code: 'NOT_A_MEMBER' });
+
+    // Case 2: invite exhausted mid-flight by a concurrent joiner.
+    const exhaustingInvite = await service.createInviteLink({
+      conversationId: convId,
+      actorAccountId: alice,
+      expiresAtMs: 0,
+      maxUses: 1,
+    });
+    messaging.submitGroupCommit = async (input) => {
+      const res = await origSubmit(input);
+      await pool.query('UPDATE groups.invites SET use_count = 1 WHERE id = $1', [exhaustingInvite.inviteId]);
+      return res;
+    };
+
+    await expect(
+      service.joinByInviteLink({
+        token: exhaustingInvite.token,
+        joinerAccountId: eve,
+        joinerDeviceId: eveDev,
+        expectedEpoch: 2,
+        envelopeId: 'race-exhausted-eve',
+        commitPayload: Buffer.from('ext-commit'),
+        groupInfo: Buffer.from('gi-3'),
+      }),
+    ).rejects.toMatchObject({ code: 'INVITE_EXHAUSTED' });
+
+    await expect(service.getGroup(convId, eve)).rejects.toMatchObject({ code: 'NOT_A_MEMBER' });
+  });
+
+  it('guards groups.groups current_epoch and group_info updates monotonically against out-of-order writes', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const convId = randomUUID();
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi-1'),
+    });
+
+    // Simulate a newer commit already persisted at epoch 5.
+    await pool.query('UPDATE groups.groups SET current_epoch = 5, group_info = $2 WHERE conversation_id = $1', [
+      convId,
+      Buffer.from('gi-5'),
+    ]);
+
+    // Simulate an out-of-order post-commit write returning an older epoch (3).
+    messaging.submitGroupCommit = async () => ({
+      conversationId: convId,
+      epoch: 3,
+      deliveredCount: 1,
+    });
+
+    await service.submitGroupCommit({
+      conversationId: convId,
+      actorAccountId: alice,
+      actorDeviceId: aliceDev,
+      expectedEpoch: 2,
+      envelopeId: 'stale-commit-3',
+      commitPayload: Buffer.from('c-3'),
+      groupInfo: Buffer.from('stale-gi-3'),
+    });
+
+    const details = await service.getGroup(convId, alice);
+    expect(details.epoch).toBe(5);
+    expect(details.groupInfo.toString('utf8')).toBe('gi-5');
+  });
+
+  it('invokes best-effort calls.evictParticipants on removeMember and leaveGroup (including solo leave)', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev = randomUUID();
+    const convId = randomUUID();
+
+    const evictions: Array<{ conversationId: string; deviceIds: string[]; reason: string }> = [];
+    const svcWithCalls = new GroupsService({
+      pool,
+      messaging,
+      identity,
+      calls: {
+        evictParticipants: async (conversationId, deviceIds, reason) => {
+          evictions.push({ conversationId, deviceIds, reason });
+        },
+      },
+      now: () => nowMs,
+    });
+
+    await svcWithCalls.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [{ accountId: bob, deviceId: bobDev }],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi-1'),
+    });
+
+    await svcWithCalls.removeMember({
+      conversationId: convId,
+      actorAccountId: alice,
+      actorDeviceId: aliceDev,
+      targetAccountId: bob,
+      expectedEpoch: 1,
+      envelopeId: 'evict-bob',
+      commitPayload: Buffer.from('c-rem'),
+      removeDeviceIds: [bobDev],
+      groupInfo: Buffer.from('gi-2'),
+    });
+
+    await svcWithCalls.leaveGroup({
+      conversationId: convId,
+      actorAccountId: alice,
+      actorDeviceId: aliceDev,
+      expectedEpoch: 2,
+      envelopeId: 'evict-alice-solo',
+      commitPayload: Buffer.alloc(0),
+      removeDeviceIds: [aliceDev],
+      groupInfo: Buffer.alloc(0),
+    });
+
+    expect(evictions).toEqual([
+      { conversationId: convId, deviceIds: [bobDev], reason: 'removed' },
+      { conversationId: convId, deviceIds: [aliceDev], reason: 'left_group' },
+    ]);
+  });
+
+  it('allows non-admin MEMBER to add and remove own linked devices (even after revocation) and rejects other Accounts', async () => {
+    const alice = randomUUID();
+    const aliceDev = randomUUID();
+    const bob = randomUUID();
+    const bobDev1 = randomUUID();
+    const bobDev2 = randomUUID();
+    const convId = randomUUID();
+
+    identity.register(bob, bobDev1);
+    identity.register(bob, bobDev2);
+    identity.register(alice, aliceDev);
+
+    await service.createGroup({
+      conversationId: convId,
+      creatorAccountId: alice,
+      creatorDeviceId: aliceDev,
+      initialEpoch: 1,
+      members: [{ accountId: bob, deviceId: bobDev1 }],
+      welcomes: [],
+      encryptedMetadata: Buffer.from('meta'),
+      groupInfo: Buffer.from('gi-1'),
+    });
+
+    // Non-admin Bob adds his own Linked Device bobDev2.
+    const added = await service.addOwnDevice({
+      conversationId: convId,
+      actorAccountId: bob,
+      actorDeviceId: bobDev1,
+      targetDeviceId: bobDev2,
+      expectedEpoch: 1,
+      envelopeId: 'env-bob-add-own',
+      commitPayload: Buffer.from('c-add-own'),
+      welcome: { envelopeId: 'w-bob-2', recipientDeviceId: bobDev2, payload: Buffer.from('w-payload') },
+      groupInfo: Buffer.from('gi-2'),
+    });
+    expect(added.epoch).toBe(2);
+
+    // Non-admin Bob cannot add Alice's device.
+    await expect(
+      service.addOwnDevice({
+        conversationId: convId,
+        actorAccountId: bob,
+        actorDeviceId: bobDev1,
+        targetDeviceId: aliceDev,
+        expectedEpoch: 2,
+        envelopeId: 'env-bob-add-alice',
+        commitPayload: Buffer.from('c-bad'),
+        welcome: { envelopeId: 'w-bad', recipientDeviceId: aliceDev, payload: Buffer.from('w-bad') },
+        groupInfo: Buffer.from('gi-bad'),
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_A_MEMBER' });
+
+    // Simulate bobDev2 already revoked in svc-identity (self-logout): removeOwnDevice still succeeds via svc-messaging membership.
+    identity.devices.set(bob, (identity.devices.get(bob) ?? []).filter((d) => d.deviceId !== bobDev2));
+    const removed = await service.removeOwnDevice({
+      conversationId: convId,
+      actorAccountId: bob,
+      actorDeviceId: bobDev1,
+      targetDeviceId: bobDev2,
+      expectedEpoch: 2,
+      envelopeId: 'env-bob-rem-own',
+      commitPayload: Buffer.from('c-rem-own'),
+      groupInfo: Buffer.from('gi-3'),
+    });
+    expect(removed.epoch).toBe(3);
+
+    // Non-admin Bob cannot remove Alice's device.
+    await expect(
+      service.removeOwnDevice({
+        conversationId: convId,
+        actorAccountId: bob,
+        actorDeviceId: bobDev1,
+        targetDeviceId: aliceDev,
+        expectedEpoch: 3,
+        envelopeId: 'env-bob-rem-alice',
+        commitPayload: Buffer.from('c-rem-bad'),
+        groupInfo: Buffer.from('gi-rem-bad'),
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_A_MEMBER' });
+  });
+});

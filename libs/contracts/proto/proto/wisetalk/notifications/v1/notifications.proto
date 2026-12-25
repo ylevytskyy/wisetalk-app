@@ -1,0 +1,122 @@
+syntax = "proto3";
+
+package wisetalk.notifications.v1;
+
+// NotificationsService owns per-Device push tokens and zero-plaintext VoIP push dispatch
+// (APNs PushKit HTTP/2, FCM HTTP v1 high-priority data push, and local capture mode).
+// VoIP push payloads carry only opaque IDs and ring-window LiveKit credentials — never
+// caller names, phone numbers, or other plaintext PII (ADR 0012).
+//
+// Failures carry a code in the status details:
+//   INVALID_REQUEST (INVALID_ARGUMENT)
+//   PLAINTEXT_FIELD_REJECTED (INVALID_ARGUMENT)
+//   CAPTURE_DISABLED (FAILED_PRECONDITION)
+service NotificationsService {
+  // RegisterPushToken upserts a push token for (device_id, token_kind).
+  rpc RegisterPushToken(RegisterPushTokenRequest) returns (RegisterPushTokenResponse);
+
+  // UnregisterPushToken deletes the push token for (device_id, token_kind) if present.
+  rpc UnregisterPushToken(UnregisterPushTokenRequest) returns (UnregisterPushTokenResponse);
+
+  // SendVoipPush dispatches a zero-plaintext VoIP INVITE or CANCEL push to all VoIP-capable
+  // tokens registered for the target device, pruning stale unregistered tokens automatically.
+  rpc SendVoipPush(SendVoipPushRequest) returns (SendVoipPushResponse);
+
+  // SendGroupCallAlertPush dispatches a zero-plaintext alert/data push for large-group calls
+  // (> 8 Accounts) to APNS_ALERT and FCM tokens, pruning stale unregistered tokens automatically.
+  rpc SendGroupCallAlertPush(SendGroupCallAlertPushRequest) returns (SendGroupCallAlertPushResponse);
+
+  // ListCapturedPushes returns pushes recorded for a device when PUSH_PROVIDER=capture.
+  // Fails with CAPTURE_DISABLED when not running in capture mode.
+  rpc ListCapturedPushes(ListCapturedPushesRequest) returns (ListCapturedPushesResponse);
+}
+
+enum PushPlatform {
+  PUSH_PLATFORM_UNSPECIFIED = 0;
+  PUSH_PLATFORM_IOS = 1;
+  PUSH_PLATFORM_ANDROID = 2;
+  PUSH_PLATFORM_WEB = 3;
+}
+
+enum PushTokenKind {
+  PUSH_TOKEN_KIND_UNSPECIFIED = 0;
+  PUSH_TOKEN_KIND_APNS_VOIP = 1;
+  PUSH_TOKEN_KIND_APNS_ALERT = 2;
+  PUSH_TOKEN_KIND_FCM = 3;
+}
+
+enum VoipPushKind {
+  VOIP_PUSH_KIND_UNSPECIFIED = 0;
+  VOIP_PUSH_KIND_INVITE = 1;
+  VOIP_PUSH_KIND_CANCEL = 2;
+}
+
+enum VoipCallType {
+  VOIP_CALL_TYPE_UNSPECIFIED = 0;
+  VOIP_CALL_TYPE_AUDIO = 1;
+  VOIP_CALL_TYPE_VIDEO = 2;
+}
+
+message RegisterPushTokenRequest {
+  string device_id = 1;
+  string account_id = 2;
+  PushPlatform platform = 3;
+  PushTokenKind token_kind = 4;
+  string token = 5;
+  string bundle_id = 6;
+}
+
+message RegisterPushTokenResponse {}
+
+message UnregisterPushTokenRequest {
+  string device_id = 1;
+  PushTokenKind token_kind = 2;
+}
+
+message UnregisterPushTokenResponse {}
+
+message SendVoipPushRequest {
+  string device_id = 1;
+  VoipPushKind kind = 2;
+  string call_id = 3;
+  string conversation_id = 4;
+  VoipCallType call_type = 5;
+  string room_name = 6;
+  string livekit_url = 7;
+  string livekit_token = 8;
+  uint32 mls_epoch = 9;
+  int64 expires_at_ms = 10;
+}
+
+message SendVoipPushResponse {
+  int32 delivered_count = 1;
+  int32 pruned_count = 2;
+}
+
+message SendGroupCallAlertPushRequest {
+  string device_id = 1;
+  string call_id = 2;
+  string conversation_id = 3;
+  VoipCallType call_type = 4;
+  int64 started_at_ms = 5;
+}
+
+message SendGroupCallAlertPushResponse {
+  int32 delivered_count = 1;
+  int32 pruned_count = 2;
+}
+
+message ListCapturedPushesRequest {
+  string device_id = 1;
+}
+
+message CapturedPush {
+  string device_id = 1;
+  PushTokenKind token_kind = 2;
+  string payload_json = 3;
+  int64 created_at_ms = 4;
+}
+
+message ListCapturedPushesResponse {
+  repeated CapturedPush pushes = 1;
+}

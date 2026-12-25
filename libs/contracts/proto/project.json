@@ -1,0 +1,14 @@
+{
+  "name": "contracts-proto",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "libs/contracts/proto/src",
+  "projectType": "library",
+  "tags": ["type:contract","scope:shared"],
+  "targets": {
+    "buf-lint": { "executor": "nx:run-commands", "options": { "command": "buf lint", "cwd": "libs/contracts/proto" } },
+    "lint": { "executor": "@nx/eslint:lint", "dependsOn": ["buf-lint"] },
+    "generate": { "executor": "nx:run-commands", "cache": false, "options": { "command": "buf generate", "cwd": "libs/contracts/proto" } },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run --passWithNoTests", "cwd": "libs/contracts/proto" } },
+    "build": { "executor": "nx:run-commands", "options": { "command": "tsc -p {projectRoot}/tsconfig.lib.json --outDir dist/{projectRoot}" } }
+  }
+}

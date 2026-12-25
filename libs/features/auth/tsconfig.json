@@ -1,0 +1,14 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "lib": ["es2023", "DOM"],
+    "customConditions": ["react-native"],
+    "noEmit": true,
+    "declaration": false,
+    "resolveJsonModule": true,
+    "types": ["jest", "node"]
+  },
+  // types.ts types `theme` in StyleSheet.create callbacks.
+  "include": ["src/**/*.ts", "src/**/*.tsx", "../../ui/theme/src/types.ts"]
+}

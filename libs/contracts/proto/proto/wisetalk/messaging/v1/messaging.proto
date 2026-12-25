@@ -1,0 +1,193 @@
+syntax = "proto3";
+
+package wisetalk.messaging.v1;
+
+// MessagingService is the MLS Delivery Service and store-and-forward per-Device Mailbox.
+// It never parses MLS payloads or stores plaintext message content, and it stays blind to
+// Account pairs (no canonical 1:1 Account-pair table; conversations are opaque IDs with
+// member devices).
+//
+// Failures carry a code in the status details:
+//   INVALID_REQUEST (INVALID_ARGUMENT)
+//   PAYLOAD_TOO_LARGE (INVALID_ARGUMENT)
+//   CONVERSATION_EXISTS (ALREADY_EXISTS)
+//   CONVERSATION_NOT_FOUND (NOT_FOUND)
+//   NOT_A_MEMBER (PERMISSION_DENIED)
+//   USE_GROUPS_API (PERMISSION_DENIED)
+//   EPOCH_CONFLICT (FAILED_PRECONDITION)
+//   MAILBOX_FULL (RESOURCE_EXHAUSTED)
+service MessagingService {
+  // CreateConversation registers an opaque conversation at initial_epoch (default 0)
+  // with kind ('dm' default, or 'group') and its member devices, and optionally fans out
+  // initial Welcome envelopes to target devices.
+  rpc CreateConversation(CreateConversationRequest) returns (CreateConversationResponse);
+
+  // SubmitCommit atomically checks expected_epoch (SELECT ... FOR UPDATE), increments epoch
+  // on match (or returns EPOCH_CONFLICT on mismatch), applies optional membership changes,
+  // and fans out the Commit envelope and any Welcome envelopes to member devices.
+  rpc SubmitCommit(SubmitCommitRequest) returns (SubmitCommitResponse);
+
+  // SendEnvelope verifies sender_device_id membership, enforces per-Device replay protection
+  // and the 10,000-row per-Device Mailbox cap (MAILBOX_FULL), persists Mailbox rows with a
+  // 30-day TTL, and publishes a Valkey pub/sub notification on `mailbox:<deviceId>`.
+  rpc SendEnvelope(SendEnvelopeRequest) returns (SendEnvelopeResponse);
+
+  // FetchMailbox returns pending non-expired Envelopes for a Device in arrival order.
+  rpc FetchMailbox(FetchMailboxRequest) returns (FetchMailboxResponse);
+
+  // AckEnvelopes hard-deletes acknowledged Envelopes for a Device immediately.
+  rpc AckEnvelopes(AckEnvelopesRequest) returns (AckEnvelopesResponse);
+
+  // ListConversationPeers returns peer Account and Device IDs that share at least one
+  // Conversation with the given Account, for realtime presence authorization.
+  rpc ListConversationPeers(ListConversationPeersRequest) returns (ListConversationPeersResponse);
+
+  // CheckMembership checks whether device_id is currently a member of conversation_id.
+  rpc CheckMembership(CheckMembershipRequest) returns (CheckMembershipResponse);
+
+  // ListConversationMembers verifies requester_device_id is a member of conversation_id
+  // (failing with NOT_A_MEMBER otherwise) and returns all current member devices.
+  rpc ListConversationMembers(ListConversationMembersRequest) returns (ListConversationMembersResponse);
+}
+
+enum EnvelopeKind {
+  ENVELOPE_KIND_UNSPECIFIED = 0;
+  ENVELOPE_KIND_APPLICATION = 1;
+  ENVELOPE_KIND_COMMIT = 2;
+  ENVELOPE_KIND_WELCOME = 3;
+}
+
+enum ConversationKind {
+  CONVERSATION_KIND_UNSPECIFIED = 0;
+  CONVERSATION_KIND_DM = 1;
+  CONVERSATION_KIND_GROUP = 2;
+}
+
+message ConversationMember {
+  string device_id = 1;
+  string account_id = 2;
+}
+
+message TargetedEnvelope {
+  string envelope_id = 1;
+  string recipient_device_id = 2;
+  bytes payload = 3;
+}
+
+message CreateConversationRequest {
+  string conversation_id = 1;
+  string creator_account_id = 2;
+  string creator_device_id = 3;
+  repeated ConversationMember members = 4;
+  repeated TargetedEnvelope welcomes = 5;
+  // Defaults to CONVERSATION_KIND_DM when omitted or unspecified.
+  optional ConversationKind kind = 6;
+  // Defaults to 0 when omitted (e.g. 1 for a Group created with initial members).
+  optional uint64 initial_epoch = 7;
+}
+
+message CreateConversationResponse {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+}
+
+message SubmitCommitRequest {
+  string conversation_id = 1;
+  string sender_device_id = 2;
+  uint64 expected_epoch = 3;
+  string envelope_id = 4;
+  bytes commit_payload = 5;
+  repeated TargetedEnvelope welcomes = 6;
+  repeated ConversationMember add_members = 7;
+  repeated string remove_device_ids = 8;
+  // Internal caller authority (e.g. "svc-groups"). Non-svc-groups callers are rejected
+  // on kind = 'group' conversations with PERMISSION_DENIED (USE_GROUPS_API).
+  optional string caller_service = 9;
+}
+
+message SubmitCommitResponse {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  uint32 delivered_count = 3;
+}
+
+message SendEnvelopeRequest {
+  string conversation_id = 1;
+  string sender_device_id = 2;
+  string envelope_id = 3;
+  EnvelopeKind kind = 4;
+  bytes payload = 5;
+  // Optional subset of member device IDs; when empty, fans out to all members except sender_device_id.
+  repeated string recipient_device_ids = 6;
+}
+
+message SendEnvelopeResponse {
+  string envelope_id = 1;
+  uint32 delivered_count = 2;
+}
+
+message FetchMailboxRequest {
+  string device_id = 1;
+  uint32 limit = 2;
+  uint64 after_seq = 3;
+}
+
+message MailboxEnvelope {
+  uint64 seq = 1;
+  string envelope_id = 2;
+  string conversation_id = 3;
+  string sender_device_id = 4;
+  EnvelopeKind kind = 5;
+  bytes payload = 6;
+  // Unix milliseconds.
+  int64 created_at_ms = 7;
+  int64 expires_at_ms = 8;
+}
+
+message FetchMailboxResponse {
+  repeated MailboxEnvelope envelopes = 1;
+  bool has_more = 2;
+}
+
+message AckEnvelopesRequest {
+  string device_id = 1;
+  repeated string envelope_ids = 2;
+}
+
+message AckEnvelopesResponse {
+  uint32 deleted_count = 1;
+}
+
+message ListConversationPeersRequest {
+  string account_id = 1;
+}
+
+message PeerDevice {
+  string account_id = 1;
+  string device_id = 2;
+}
+
+message ListConversationPeersResponse {
+  repeated string peer_account_ids = 1;
+  repeated PeerDevice peer_devices = 2;
+}
+
+message CheckMembershipRequest {
+  string conversation_id = 1;
+  string device_id = 2;
+}
+
+message CheckMembershipResponse {
+  bool is_member = 1;
+}
+
+message ListConversationMembersRequest {
+  string conversation_id = 1;
+  string requester_device_id = 2;
+}
+
+message ListConversationMembersResponse {
+  repeated ConversationMember members = 1;
+  ConversationKind kind = 2;
+  uint64 current_epoch = 3;
+}

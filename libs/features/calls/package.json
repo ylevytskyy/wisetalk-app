@@ -1,0 +1,31 @@
+{
+  "name": "@wisetalk/features-calls",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "i18next": "26.4.2",
+    "react-i18next": "17.0.15"
+  },
+  "devDependencies": {
+    "@react-native/jest-preset": "0.86.3",
+    "@react-native/normalize-colors": "0.86.3",
+    "@testing-library/react-native": "13.3.3",
+    "@types/jest": "29.5.14",
+    "@types/react": "~19.2.2",
+    "jest": "29.7.0",
+    "jest-expo": "~57.0.5",
+    "lucide-react-native": "1.52.0",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "react-native": "0.86.3",
+    "react-native-gesture-handler": "~2.32.0",
+    "react-native-nitro-modules": "0.37.1",
+    "react-native-reanimated": "4.5.1",
+    "react-native-svg": "15.15.4",
+    "react-native-unistyles": "3.4.0",
+    "react-native-web": "0.21.3",
+    "react-native-worklets": "0.10.1",
+    "typescript": "5.9.3"
+  }
+}

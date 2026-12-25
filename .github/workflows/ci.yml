@@ -1,0 +1,283 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    # Weekly Monday 06:00 UTC scan so newly disclosed Node/Rust advisories are caught between commits.
+    - cron: '0 6 * * 1'
+
+# Least privilege: every job only reads the repository. No secrets are used anywhere.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NX_NO_CLOUD: 'true'
+  NX_DAEMON: 'false'
+  # docs/versions.md: node v24.13.1, pnpm 11.5.0 (pnpm comes from package.json "packageManager").
+  NODE_VERSION: '24.13.1'
+
+jobs:
+  nx:
+    name: nx
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # nx-set-shas on push asks the Actions API for the last successful run; that needs actions: read.
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # nx-set-shas needs the history to find the base SHA
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # `mobile:build` depends on client-crypto:build-wasm (the app imports client-crypto).
+      - uses: ./.github/actions/rust-wasm
+      # `client-crypto:license-rust` runs `cargo deny check licenses`. Release binary, checksum verified (cargo-deny 0.20.2, as used locally).
+      - name: Install cargo-deny (checksum verified)
+        env:
+          CARGO_DENY_VERSION: '0.20.2'
+          CARGO_DENY_SHA256: '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f'
+        run: |
+          asset="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tgz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${asset}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$HOME/.cargo/bin" --strip-components=1 "${asset}/cargo-deny"
+          cargo deny --version
+      - uses: nrwl/nx-set-shas@afb73a62d26e41464e9254689e1fd6122ee683c1 # v5.0.1
+        with:
+          main-branch-name: main
+      - name: Affected projects
+        run: |
+          echo "NX_BASE=$NX_BASE NX_HEAD=$NX_HEAD"
+          affected=$(pnpm nx show projects --affected)
+          echo "Affected projects:"
+          echo "$affected"
+          {
+            echo "### Affected projects"
+            echo "base \`$NX_BASE\` head \`$NX_HEAD\`"
+            echo '```'
+            echo "$affected"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$affected" ]; then echo "::warning::nx affected found no projects; check the base SHA"; fi
+      # Docker is available on the runner; some test targets start Testcontainers, so run one project at a time.
+      - run: pnpm nx affected -t lint test build --parallel=1
+
+  snapshot:
+    name: snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # DoD 6: every primitive and component has a story and light and dark baselines.
+      - run: pnpm nx run ui-kit:coverage --skip-nx-cache
+      # Builds Storybook, then compares every story in the pinned Playwright container (same image as the
+      # baselines). A changed story fails the job; the log names each as "snapshot: FAILED compare <story> [<theme>]".
+      - run: pnpm nx run ui-kit:snapshot --skip-nx-cache
+
+  license:
+    name: license
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm license:check
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITLEAKS_VERSION: '8.30.1'
+      # From gitleaks_8.30.1_checksums.txt of the release.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history, every branch
+          persist-credentials: false
+      - name: Install gitleaks (checksum verified)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+      - name: Scan full history
+        run: '"$RUNNER_TEMP/gitleaks-bin/gitleaks" detect --source . --log-opts="--all" --redact --verbose'
+
+  dependency-audit:
+    name: dependency-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Production Node dependency audit (zero high/critical)
+        run: pnpm audit --prod --audit-level=high
+      - name: Install cargo-deny (checksum verified)
+        env:
+          CARGO_DENY_VERSION: '0.20.2'
+          CARGO_DENY_SHA256: '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f'
+        run: |
+          asset="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tgz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${asset}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$HOME/.cargo/bin" --strip-components=1 "${asset}/cargo-deny"
+      - name: Rust advisory audit
+        run: |
+          cargo deny --manifest-path libs/client/crypto/core/Cargo.toml check advisories
+          cargo deny --manifest-path libs/client/crypto/module/rust/Cargo.toml check advisories
+
+  helm-lint:
+    name: helm-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+      - name: Lint and template Helm chart across all profiles
+        run: |
+          helm lint infra/helm/wisetalk
+          helm lint infra/helm/wisetalk -f infra/helm/wisetalk/values-oke-free.yaml
+          helm lint infra/helm/wisetalk -f infra/helm/wisetalk/values-aws-prod.yaml
+          helm template wisetalk infra/helm/wisetalk > /dev/null
+          helm template wisetalk infra/helm/wisetalk -f infra/helm/wisetalk/values-oke-free.yaml > /dev/null
+          helm template wisetalk infra/helm/wisetalk -f infra/helm/wisetalk/values-aws-prod.yaml > /dev/null
+
+  integration:
+    name: integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # svc-contacts builds/copies the OPRF WASM binary via client-crypto:build-wasm.
+      - uses: ./.github/actions/rust-wasm
+      # S4a/S4b/S4c: specs that start their own Postgres and Redpanda through Testcontainers (libs/server/testing).
+      - name: Testcontainers specs
+        run: pnpm nx run-many -t test -p edge realtime server-kafka server-observability svc-calls svc-contacts svc-echo svc-groups svc-identity svc-keys svc-media svc-messaging svc-notifications --parallel=1 --skip-nx-cache
+      # svc-echo trace e2e against the Compose stack. infra/.env is gitignored; the template holds dev-only placeholders.
+      - name: Compose stack for svc-echo e2e
+        run: |
+          cp infra/.env.example infra/.env
+          pnpm stack:install
+          docker compose -f infra/docker-compose.yml --project-directory infra up -d --wait --wait-timeout 240 postgres redpanda lgtm
+      - name: svc-echo trace e2e
+        run: pnpm nx run svc-echo:e2e-trace --skip-nx-cache
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose -f infra/docker-compose.yml --project-directory infra logs --no-color --tail=200
+      - name: Stop stack
+        if: always()
+        run: docker compose -f infra/docker-compose.yml --project-directory infra down -v
+
+  # Signup in a real browser (Chromium) against the web export and the real services: edge, svc-identity and svc-keys from their `build`
+  # output, Postgres, Valkey and Redpanda in Testcontainers (apps/mobile/e2e/signup-stack.ts). Gates the merge (plan S10).
+  web-e2e:
+    name: web-e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/rust-wasm
+      - name: Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+      # Builds the web export, edge, svc-identity and svc-keys first (target dependsOn), then runs the spec.
+      - name: Signup e2e
+        run: pnpm nx run mobile:signup-e2e --skip-nx-cache
+      # Builds remaining M4 services (svc-contacts, svc-messaging, realtime) and runs 2-user E2EE chat gate (plan S8).
+      - name: Chat e2e
+        run: pnpm nx run mobile:chat-e2e --skip-nx-cache
+      # Builds svc-media and runs 2-user + unauthorized 3rd-user E2EE media gate against SeaweedFS S3 (M5 plan S6).
+      - name: Media e2e
+        run: pnpm nx run mobile:media-e2e --skip-nx-cache
+      # Builds svc-calls and svc-notifications and runs 2-user + unauthorized 3rd-user real-LiveKit E2EE calls gate (M6 plan S6).
+      - name: Calls e2e
+        run: pnpm nx run mobile:calls-e2e --skip-nx-cache
+      # Builds svc-groups and runs 4-user E2EE groups gate (M7 plan S6).
+      - name: Groups e2e
+        run: pnpm nx run mobile:groups-e2e --skip-nx-cache
+      # Runs 4-user + 5th-user real-LiveKit E2EE group calls gate (M8 plan S5).
+      - name: Group calls e2e
+        run: pnpm nx run mobile:group-calls-e2e --skip-nx-cache
+      # Runs 3-context multi-device QR linking, 30-day history transfer, split-pane & revocation gate (M9 plan S5).
+      - name: Multi-device e2e
+        run: pnpm nx run mobile:multi-device-e2e --skip-nx-cache
+      # AC-M3-5: a second signup with sentinel phone, codes, PINs and Device keys; service logs, DB dumps and Valkey must hold none of
+      # them in clear text. Reuses the dist/ the step above built; exit 1 is a leak, exit 2 a sweep that could not run.
+      - name: Leak sweep
+        run: LEAK_SWEEP_SKIP_BUILD=1 tools/scripts/leak-sweep.sh
+      - name: Service logs on failure
+        if: failure()
+        run: |
+          for f in .workspace/logs/signup-e2e/*.log .workspace/logs/chat-e2e/*.log .workspace/logs/media-e2e/*.log .workspace/logs/calls-e2e/*.log .workspace/logs/groups-e2e/*.log .workspace/logs/group-calls-e2e/*.log; do [ -f "$f" ] && { echo "::group::$f"; tail -n 150 "$f"; echo "::endgroup::"; }; done
+          for f in .workspace/logs/leak-sweep/run-*/sweep.log .workspace/logs/leak-sweep/run-*/driver.log; do [ -f "$f" ] && { echo "::group::$f"; tail -n 80 "$f"; echo "::endgroup::"; }; done; true
+      # Playwright traces (every browser context: DOM snapshots, console, network), error-context.md and full service logs of the
+      # failed run. Test-only data; leak-sweep database dumps are left out.
+      - name: Upload e2e evidence on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-e2e-evidence
+          path: |
+            .workspace/logs/*-e2e/
+            .workspace/logs/leak-sweep/run-*/*.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14

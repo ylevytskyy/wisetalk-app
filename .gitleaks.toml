@@ -1,0 +1,29 @@
+title = "wisetalk gitleaks"
+
+[extend]
+useDefault = true
+
+# Every entry below was read and holds no credential. Paths only, so a real secret anywhere else still fails the scan.
+[[allowlists]]
+description = "Public MLS known-answer test vectors (RFC 9420 style); the keys in them are published test data"
+paths = ['''^(libs/client/crypto/core|spikes/sa-crypto/(core|module))/vectors/.*\.json$''']
+
+[[allowlists]]
+description = "Cargo.lock checksums; the rule matches a crate checksum next to the crate name libcrux-secrets"
+paths = ['''(^|/)Cargo\.lock$''']
+
+[[allowlists]]
+description = "Fixture generator: the flagged line is a call that passes a variable named keys, no literal key"
+paths = ['''^libs/client/crypto/core/examples/gen_envelope_fixture\.rs$''']
+
+[[allowlists]]
+description = "M0 spike: the flagged secretHex is the counting pattern 0011..ff, a throwaway test value (read in the file)"
+paths = ['''^spikes/sb-call-e2ee/web-proof/key-check\.mjs$''']
+
+[[allowlists]]
+description = "M5 unit tests: synthetic base64 sentinel strings ('SENTINEL_BLOB_KEY' / 'SENTINEL_NATIVE_KEY') used to assert encrypted storage hides plaintext"
+paths = ['''^libs/client/store/src/message-store\.(web|native)\.spec\.ts$''']
+
+[[allowlists]]
+description = "M6 call-key HKDF known-answer test vectors (synthetic repeating/counting hex inputs: 11.., 0001..1f, 22.., ff..)"
+paths = ['''^libs/client/crypto/fixtures/call-key-vectors\.json$''']

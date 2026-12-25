@@ -1,0 +1,53 @@
+{
+  "name": "client-crypto",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "libs/client/crypto/src",
+  "projectType": "library",
+  "tags": ["type:data", "scope:client"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "build-wasm": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": ["{projectRoot}/core/Cargo.toml", "{projectRoot}/core/Cargo.lock", "{projectRoot}/core/src/**/*", "{projectRoot}/core/wasm/Cargo.toml", "{projectRoot}/core/wasm/Cargo.lock", "{projectRoot}/core/wasm/src/**/*", "{projectRoot}/core/wasm/build.sh"],
+      "outputs": ["{projectRoot}/src/generated"],
+      "options": { "command": "bash libs/client/crypto/core/wasm/build.sh" }
+    },
+    "test-rust": {
+      "executor": "nx:run-commands",
+      "options": { "command": "cargo test --locked", "cwd": "libs/client/crypto/core" }
+    },
+    "license-rust": {
+      "executor": "nx:run-commands",
+      "options": { "command": "cargo deny check licenses", "cwd": "libs/client/crypto/core" }
+    },
+    "test-rust-native": {
+      "executor": "nx:run-commands",
+      "options": { "command": "cargo test --locked", "cwd": "libs/client/crypto/module/rust" }
+    },
+    "license-rust-native": {
+      "executor": "nx:run-commands",
+      "options": { "command": "cargo deny check licenses", "cwd": "libs/client/crypto/module/rust" }
+    },
+    "build-native-ios": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": { "command": "bash libs/client/crypto/module/build-native.sh ios" }
+    },
+    "build-native-android": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": { "command": "bash libs/client/crypto/module/build-native.sh android" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build-wasm", "test-rust", "license-rust", "test-rust-native", "license-rust-native"],
+      "options": { "command": "vitest run", "cwd": "libs/client/crypto" }
+    },
+    "build": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build-wasm"],
+      "options": { "command": "tsc -p {projectRoot}/tsconfig.lib.json --noEmit" }
+    }
+  }
+}

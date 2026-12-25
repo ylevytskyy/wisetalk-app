@@ -1,0 +1,12 @@
+{
+  "name": "server-kafka",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "libs/server/kafka/src",
+  "projectType": "library",
+  "tags": ["type:util", "scope:server"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run --passWithNoTests", "cwd": "libs/server/kafka" } },
+    "build": { "executor": "nx:run-commands", "options": { "command": "tsc -p {projectRoot}/tsconfig.lib.json --noEmit" } }
+  }
+}

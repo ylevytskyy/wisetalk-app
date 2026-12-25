@@ -1,0 +1,23 @@
+import 'reflect-metadata';
+import { NestFactory } from '@nestjs/core';
+import { intEnv, optionalEnv, requireEnv } from '@wisetalk/server-kernel';
+import { RedactingLogger } from '@wisetalk/server-observability';
+import { AppModule } from './app.module';
+import { startTelemetry, SERVICE_NAME } from './telemetry';
+
+startTelemetry();
+const app = await NestFactory.createApplicationContext(
+  AppModule.register({
+    // Connection string for the <%= role %> role (see provision.ts), never an admin URL.
+    databaseUrl: requireEnv(process.env, '<%= envPrefix %>_DATABASE_URL'),
+    grpcAddress: optionalEnv(process.env, 'GRPC_ADDRESS', '127.0.0.1:<%= grpcPort %>'),
+    kafka: {
+      brokers: optionalEnv(process.env, 'KAFKA_BROKERS', '127.0.0.1:4103').split(','),
+      groupId: optionalEnv(process.env, 'KAFKA_GROUP_ID', SERVICE_NAME),
+      relayIntervalMs: intEnv(process.env, 'RELAY_INTERVAL_MS', 500),
+    },
+    migrationsFolder: optionalEnv(process.env, 'MIGRATIONS_DIR', new URL('./migrations', import.meta.url).pathname),
+  }),
+  { logger: new RedactingLogger(SERVICE_NAME) },
+);
+app.enableShutdownHooks();

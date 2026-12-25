@@ -1,0 +1,37 @@
+{
+  "name": "svc-contacts",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/svc-contacts/src",
+  "projectType": "application",
+  "tags": ["type:app", "scope:server"],
+  "targets": {
+    "build-oprf-wasm": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["client-crypto:build-wasm"],
+      "cache": true,
+      "inputs": ["{workspaceRoot}/libs/client/crypto/src/generated/**/*"],
+      "outputs": ["{projectRoot}/src/oprf/generated"],
+      "options": {
+        "command": "mkdir -p apps/svc-contacts/src/oprf/generated && cp libs/client/crypto/src/generated/wt_crypto.js libs/client/crypto/src/generated/wt_crypto.d.ts libs/client/crypto/src/generated/wt_crypto_wasm_b64.js libs/client/crypto/src/generated/wt_crypto_wasm_b64.d.ts apps/svc-contacts/src/oprf/generated/"
+      }
+    },
+    "lint": { "executor": "@nx/eslint:lint", "dependsOn": ["build-oprf-wasm"] },
+    "test": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build-oprf-wasm"],
+      "options": { "command": "vitest run {args.testPathPattern}", "testPathPattern": "", "forwardAllArgs": false, "cwd": "apps/svc-contacts" }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build-oprf-wasm"],
+      "options": { "command": "tsc -p apps/svc-contacts/tsconfig.app.json --noEmit" }
+    },
+    "build": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["typecheck"],
+      "options": { "command": "node tools/scripts/build-app.mjs apps/svc-contacts src/main.ts src/provision.ts --copy migrations" }
+    },
+    "provision": { "executor": "nx:run-commands", "dependsOn": ["build"], "options": { "command": "node dist/apps/svc-contacts/provision.mjs" } },
+    "serve": { "executor": "nx:run-commands", "dependsOn": ["build"], "options": { "command": "node dist/apps/svc-contacts/main.mjs" } }
+  }
+}

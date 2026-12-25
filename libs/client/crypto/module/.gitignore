@@ -1,0 +1,8 @@
+node_modules/
+# Native build products of `ubrn build` (rebuilt by nx run client-crypto:build-native-*)
+*.a
+*.xcframework/
+rust/target/
+android/build/
+android/.cxx/
+ios/build/

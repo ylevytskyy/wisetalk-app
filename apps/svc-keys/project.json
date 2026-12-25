@@ -1,0 +1,19 @@
+{
+  "name": "svc-keys",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/svc-keys/src",
+  "projectType": "application",
+  "tags": ["type:app", "scope:server"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run {args.testPathPattern}", "testPathPattern": "", "forwardAllArgs": false, "cwd": "apps/svc-keys" } },
+    "typecheck": { "executor": "nx:run-commands", "options": { "command": "tsc -p apps/svc-keys/tsconfig.app.json --noEmit" } },
+    "build": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["typecheck"],
+      "options": { "command": "node tools/scripts/build-app.mjs apps/svc-keys src/main.ts src/provision.ts --copy migrations" }
+    },
+    "provision": { "executor": "nx:run-commands", "dependsOn": ["build"], "options": { "command": "node dist/apps/svc-keys/provision.mjs" } },
+    "serve": { "executor": "nx:run-commands", "dependsOn": ["build"], "options": { "command": "node dist/apps/svc-keys/main.mjs" } }
+  }
+}

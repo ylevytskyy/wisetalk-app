@@ -1,0 +1,52 @@
+{
+  "format": "wisetalk.media-aead/v1",
+  "version": 1,
+  "chunkSize": 65536,
+  "patternRule": "byte[i] = (i * 31 + 17) & 0xff",
+  "vectors": [
+    {
+      "name": "empty-0b",
+      "plaintextLen": 0,
+      "blobKeyHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "saltHex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "plaintextSha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ciphertextLen": 16,
+      "ciphertextSha256Hex": "f77949088d1a339f7d65480a396bc9e9acab159736c80209f569921982c43948",
+      "firstChunkPrefixHex": "e3d7b69bbcec0227c06a141f910db801",
+      "lastChunkSuffixHex": "e3d7b69bbcec0227c06a141f910db801"
+    },
+    {
+      "name": "small-100b",
+      "plaintextLen": 100,
+      "blobKeyHex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "saltHex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "plaintextSha256Hex": "dad90e3123688cb8e1b4da2f800aeba1fd697c22e6a27c2076a97cea7fcd46ae",
+      "ciphertextLen": 116,
+      "ciphertextSha256Hex": "1411178e6d506bc199431d8ce9964e8d99341f96c6edf0b57d99ca357f039a77",
+      "firstChunkPrefixHex": "8c0a234710ba3d5fdfc1b139831446721477c59a5dc439e20926534aa0364e62",
+      "lastChunkSuffixHex": "e57d9ec1ed5d0d869779f55f07ac869767d27e0a3130ecde36bb0b35e63f397f"
+    },
+    {
+      "name": "exact-64kib",
+      "plaintextLen": 65536,
+      "blobKeyHex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "saltHex": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "plaintextSha256Hex": "f8a38b49873588eea0fa55c178b2ad20a05eb7f3eccf55623323405fdec79fe9",
+      "ciphertextLen": 65552,
+      "ciphertextSha256Hex": "2042d054ccc27f0b43993084615d96f4e8cb753c27c6ae43dda94e32b152c7e2",
+      "firstChunkPrefixHex": "83117474f66ab26e06a74854dd6f68712f995ce25ad6ed0792d0583da63d5d9a",
+      "lastChunkSuffixHex": "7507f269e5fd51831607dcddd31756f370ca8a7fb9889d52f2f4db54be05d44b"
+    },
+    {
+      "name": "multi-chunk-150kib",
+      "plaintextLen": 153600,
+      "blobKeyHex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "saltHex": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "plaintextSha256Hex": "52272064bafd77536051fbd064aeb49c17a1b4712f537f84bc878c42fdc68467",
+      "ciphertextLen": 153648,
+      "ciphertextSha256Hex": "d17c680d9a1471f4c6fd20bbddaa7bb6e3e918a01e3c9e4de885879e15df0595",
+      "firstChunkPrefixHex": "fcae6225cfb43bf070275e60479c6330c9c368fa74930a13d76b7dcdd3e46a1c",
+      "lastChunkSuffixHex": "8bbce565871760723e8f83845e34830161de26db9012ba36a867393787b3027e"
+    }
+  ]
+}

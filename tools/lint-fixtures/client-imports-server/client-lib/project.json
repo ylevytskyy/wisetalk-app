@@ -1,0 +1,7 @@
+{
+  "name": "fixture-client-lib",
+  "sourceRoot": "tools/lint-fixtures/client-imports-server/client-lib/src",
+  "projectType": "library",
+  "tags": ["type:util","scope:client"],
+  "targets": {}
+}

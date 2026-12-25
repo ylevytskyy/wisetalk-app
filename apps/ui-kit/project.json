@@ -1,0 +1,41 @@
+{
+  "name": "ui-kit",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/ui-kit/src",
+  "projectType": "application",
+  "tags": ["type:app", "scope:client"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "pnpm exec jest", "cwd": "apps/ui-kit" } },
+    "typecheck": { "executor": "nx:run-commands", "options": { "command": "pnpm exec tsc -p tsconfig.json", "cwd": "apps/ui-kit" } },
+    "build": {
+      "executor": "nx:run-commands",
+      "outputs": ["{workspaceRoot}/dist/apps/ui-kit/web"],
+      "options": { "command": "pnpm exec storybook build --output-dir ../../dist/apps/ui-kit/web --disable-telemetry && node scripts/check-stories-index.js ../../dist/apps/ui-kit/web/index.json", "cwd": "apps/ui-kit" }
+    },
+    "export": {
+      "executor": "nx:run-commands",
+      "outputs": ["{workspaceRoot}/dist/apps/ui-kit/rn"],
+      "options": { "command": "pnpm exec expo export --platform ios --output-dir ../../dist/apps/ui-kit/rn", "cwd": "apps/ui-kit" }
+    },
+    "storybook": {
+      "executor": "nx:run-commands",
+      "continuous": true,
+      "options": { "command": "pnpm exec storybook dev --port 6107 --no-open --disable-telemetry", "cwd": "apps/ui-kit" }
+    },
+    "coverage": {
+      "executor": "nx:run-commands",
+      "options": { "command": "node scripts/coverage.js", "cwd": "apps/ui-kit" }
+    },
+    "snapshot": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build"],
+      "options": { "command": "node scripts/snapshot.js", "cwd": "apps/ui-kit" }
+    },
+    "snapshot:update": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build"],
+      "options": { "command": "node scripts/snapshot.js --update", "cwd": "apps/ui-kit" }
+    }
+  }
+}

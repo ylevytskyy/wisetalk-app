@@ -1,0 +1,38 @@
+{
+  "format": "wisetalk.call-key/v1",
+  "exporterLabel": "wisetalk-call",
+  "hkdfInfoPrefix": "wisetalk-call-v1",
+  "keyLengthBytes": 32,
+  "vectors": [
+    {
+      "name": "epoch-0-all-11",
+      "exporterSecretHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "epoch": 0,
+      "expectedKeyHex": "99f4f2a635bbd31dfb22b64ca846e0235298eb280940c076ae2f714c295ef505"
+    },
+    {
+      "name": "epoch-1-all-11",
+      "exporterSecretHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "epoch": 1,
+      "expectedKeyHex": "f7477dfaddad7b33744b477505f959a211aafcac7c20531e0b8be07e0fe40191"
+    },
+    {
+      "name": "epoch-1-seq",
+      "exporterSecretHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "epoch": 1,
+      "expectedKeyHex": "12c4d244e24536836b80e64fc309c67885212831855e8291c3f482d17298ea8a"
+    },
+    {
+      "name": "epoch-42-all-22",
+      "exporterSecretHex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "epoch": 42,
+      "expectedKeyHex": "cba3b79188d1d065239da9d68b003a3bf733f6ea61b51e1f3ed8328e9924e715"
+    },
+    {
+      "name": "epoch-max-u32",
+      "exporterSecretHex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "epoch": 4294967295,
+      "expectedKeyHex": "bfc3a2dfe4bc098f0127afd38a0c1deda968b98666c73dc6119e4c4f7f7e014d"
+    }
+  ]
+}

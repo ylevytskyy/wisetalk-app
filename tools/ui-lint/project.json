@@ -1,0 +1,12 @@
+{
+  "name": "tools-ui-lint",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "tools/ui-lint/src",
+  "projectType": "library",
+  "tags": ["type:util", "scope:shared"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run", "cwd": "tools/ui-lint" } },
+    "build": { "executor": "nx:run-commands", "options": { "command": "echo \"tools-ui-lint: nothing to build\"" } }
+  }
+}

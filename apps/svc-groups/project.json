@@ -1,0 +1,19 @@
+{
+  "name": "svc-groups",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/svc-groups/src",
+  "projectType": "application",
+  "tags": ["type:app", "scope:server"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run {args.testPathPattern}", "testPathPattern": "", "forwardAllArgs": false, "cwd": "apps/svc-groups" } },
+    "typecheck": { "executor": "nx:run-commands", "options": { "command": "tsc -p apps/svc-groups/tsconfig.app.json --noEmit" } },
+    "build": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["typecheck"],
+      "options": { "command": "node tools/scripts/build-app.mjs apps/svc-groups src/main.ts src/provision.ts --copy migrations" }
+    },
+    "provision": { "executor": "nx:run-commands", "dependsOn": ["build"], "options": { "command": "node dist/apps/svc-groups/provision.mjs" } },
+    "serve": { "executor": "nx:run-commands", "dependsOn": ["build"], "options": { "command": "node dist/apps/svc-groups/main.mjs" } }
+  }
+}

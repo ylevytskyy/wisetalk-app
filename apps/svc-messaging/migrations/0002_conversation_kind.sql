@@ -1,0 +1,2 @@
+ALTER TABLE "messaging"."conversations" ADD COLUMN "kind" text DEFAULT 'dm' NOT NULL;--> statement-breakpoint
+ALTER TABLE "messaging"."conversations" ADD CONSTRAINT "conversations_kind_ck" CHECK ("messaging"."conversations"."kind" in ('dm', 'group'));

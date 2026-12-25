@@ -1,0 +1,20 @@
+{
+  "name": "@wisetalk/features-devices",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "i18next": "26.4.2",
+    "react-i18next": "17.0.15"
+  },
+  "devDependencies": {
+    "@types/react": "~19.2.2",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "react-native": "0.86.3",
+    "react-native-svg": "15.15.4",
+    "react-native-unistyles": "3.4.0",
+    "react-native-web": "0.21.3",
+    "typescript": "5.9.3"
+  }
+}

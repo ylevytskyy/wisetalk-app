@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "name": "WiseTalk UI Kit",
+    "slug": "wisetalk-ui-kit",
+    "version": "0.0.1",
+    "orientation": "portrait",
+    "platforms": ["ios", "android"],
+    "ios": { "bundleIdentifier": "app.wisetalk.uikit" },
+    "android": { "package": "app.wisetalk.uikit" },
+    "plugins": ["@wisetalk/expo-plugins"]
+  }
+}

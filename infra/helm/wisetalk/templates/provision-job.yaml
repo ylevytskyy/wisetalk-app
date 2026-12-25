@@ -1,0 +1,73 @@
+{{- if .Values.provisionJob.enabled }}
+{{- $root := . -}}
+{{- range $name, $svc := .Values.services }}
+{{- if $svc.provision }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "wisetalk.serviceName" (dict "root" $root "component" $name) }}-provision
+  labels:
+    {{- include "wisetalk.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ $root.Values.provisionJob.backoffLimit | default 3 }}
+  ttlSecondsAfterFinished: {{ $root.Values.provisionJob.ttlSecondsAfterFinished | default 600 }}
+  template:
+    metadata:
+      labels:
+        {{- include "wisetalk.labels" $root | nindent 8 }}
+        {{- include "wisetalk.componentSelectorLabels" (dict "root" $root "component" $name) | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      {{- with $root.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: provision
+          image: {{ include "wisetalk.image" (dict "root" $root "component" $name) }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          command:
+            - node
+            - {{ printf "dist/apps/%s/provision.mjs" $name }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          envFrom:
+            - configMapRef:
+                name: {{ include "wisetalk.fullname" $root }}-config
+            - secretRef:
+                name: {{ $root.Values.secrets.existingSecretName | quote }}
+          {{- with $root.Values.provisionJob.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- end }}
+{{- end }}

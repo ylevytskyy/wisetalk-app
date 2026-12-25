@@ -1,0 +1,25 @@
+# Never exclude dist/ — Dockerfile.service copies prebuilt dist/apps/<APP_NAME>/.
+node_modules
+**/node_modules
+.git
+.github
+.nx
+.logs
+.env
+.env.*
+coverage
+apps/mobile
+apps/ui-kit
+dist/apps/mobile
+dist/apps/ui-kit
+docs
+specs
+infra/helm
+infra/smoke
+infra/test
+tools/load-test
+**/*.spec.ts
+**/*.test.ts
+**/*.e2e.ts
+**/*.e2e.spec.ts
+*.log

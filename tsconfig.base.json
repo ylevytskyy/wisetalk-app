@@ -1,0 +1,38 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "lib": ["es2023"],
+    "strict": true,
+    "skipLibCheck": true,
+    "declaration": true,
+    "esModuleInterop": true,
+    "baseUrl": ".",
+    "paths": {
+      "@wisetalk/contracts-proto": ["libs/contracts/proto/src/index.ts"],
+      "@wisetalk/server-kernel": ["libs/server/kernel/src/index.ts"],
+      "@wisetalk/server-grpc": ["libs/server/grpc/src/index.ts"],
+      "@wisetalk/server-kafka": ["libs/server/kafka/src/index.ts"],
+      "@wisetalk/server-observability": ["libs/server/observability/src/index.ts"],
+      "@wisetalk/server-testing": ["libs/server/testing/src/index.ts"],
+      "@wisetalk/client-crypto": ["libs/client/crypto/src/index.ts"],
+      "@wisetalk/crypto-native": ["libs/client/crypto/module/src/index.ts"],
+      "@wisetalk/client-store": ["libs/client/store/src/index.ts"],
+      "@wisetalk/client-api": ["libs/client/api/src/index.ts"],
+      "@wisetalk/client-realtime": ["libs/client/realtime/src/index.ts"],
+      "@wisetalk/client-calls": ["libs/client/calls/src/index.ts"],
+      "@wisetalk/features-auth": ["libs/features/auth/src/index.ts"],
+      "@wisetalk/features-calls": ["libs/features/calls/src/index.ts"],
+      "@wisetalk/features-chat": ["libs/features/chat/src/index.ts"],
+      "@wisetalk/features-devices": ["libs/features/devices/src/index.ts"],
+      "@wisetalk/features-groups": ["libs/features/groups/src/index.ts"],
+      "@wisetalk/ui-tokens": ["libs/ui/tokens/src/index.ts"],
+      "@wisetalk/ui-theme": ["libs/ui/theme/src/index.ts"],
+      "@wisetalk/ui-primitives": ["libs/ui/primitives/src/index.ts"],
+      "@wisetalk/ui-components": ["libs/ui/components/src/index.ts"],
+      "@wisetalk/tools": ["tools/plugin/src/index.ts"],
+      "@fixtures/app-b": ["tools/lint-fixtures/app-imports-app/app-b/src/index.ts"]
+    }
+  }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "wt-crypto-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+description = "WiseTalk client crypto: wasm-bindgen wrapper around wt-crypto-core (web build)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# No [patch.crates-io] here on purpose: the ship WASM links the unpatched crates.io openmls 0.9.0.
+[dependencies]
+wt-crypto-core = { path = "..", features = ["js"] }
+wasm-bindgen = "=0.2.129"
+js-sys = "0.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

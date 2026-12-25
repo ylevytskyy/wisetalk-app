@@ -1,0 +1,10 @@
+name: Rust wasm toolchain
+description: wasm32 target and wasm-bindgen-cli, which `nx run client-crypto:build-wasm` needs (libs/client/crypto/core/wasm/build.sh). Every web build of the mobile app depends on it.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        rustup target add wasm32-unknown-unknown
+        # Must equal the version the wasm-bindgen crate in libs/client/crypto/core/wasm/Cargo.lock resolves to; build.sh checks it.
+        cargo install wasm-bindgen-cli --version 0.2.129 --locked

@@ -1,0 +1,11 @@
+{
+  "name": "expo-plugins",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "tools/expo-plugins",
+  "projectType": "library",
+  "tags": ["type:util", "scope:shared"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "pnpm exec jest", "cwd": "tools/expo-plugins" } }
+  }
+}

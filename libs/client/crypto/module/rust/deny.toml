@@ -1,0 +1,36 @@
+# License gate (ADR 0001, 0017): no AGPL/GPL dependencies; our own crates are AGPL-3.0-only. Run: cargo deny check licenses
+[graph]
+targets = []
+all-features = true
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+# Our own crates, by name, so no other AGPL crate passes.
+exceptions = [
+    { crate = "wt-crypto-core", allow = ["AGPL-3.0-only"] },
+    { crate = "wt-crypto-uniffi", allow = ["AGPL-3.0-only"] },
+]
+
+[advisories]
+version = 2
+ignore = [
+    # curve25519-dalek 4.1.3 (transitive via openmls 0.9 / voprf 0.5): affects ONLY AVX-512 backend on nightly/avx512ifma;
+    # WiseTalk builds on Rust stable for arm64 mobile and wasm32 (curve25519-dalek 5.x upgraded to 5.1.0).
+    "RUSTSEC-2026-0620",
+    # crypto-bigint 0.5.5 (transitive via openmls 0.9 / elliptic-curve 0.13 / voprf 0.5): fix requires upstream 0.7 major bump.
+    "RUSTSEC-2026-0387",
+    # proc-macro-error2 2.0.1 (compile-time proc-macro transitive via hax-lib-macros): unmaintained, no upstream replacement yet.
+    "RUSTSEC-2026-0173",
+]

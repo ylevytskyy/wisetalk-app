@@ -1,0 +1,253 @@
+syntax = "proto3";
+
+package wisetalk.calls.v1;
+
+// CallsService is the server authority for 1:1 and Group E2EE call state, per-Account busy locks,
+// minimal-grant LiveKit room token minting, realtime signaling fan-out, and VoIP/alert push dispatch.
+// Stores only opaque IDs (call_id, conversation_id, caller_device_id, call_type, mls_epoch,
+// state, timestamps) — zero phone numbers, display names, or media keys (ADR 0012, ADR 0014).
+//
+// Failures carry a code in the status details:
+//   INVALID_REQUEST (INVALID_ARGUMENT)
+//   NOT_A_MEMBER (PERMISSION_DENIED)
+//   FORBIDDEN (PERMISSION_DENIED)
+//   CALL_NOT_FOUND (NOT_FOUND)
+//   CALLER_BUSY (FAILED_PRECONDITION)
+//   CALLEE_BUSY (FAILED_PRECONDITION)
+//   INVALID_STATE (FAILED_PRECONDITION)
+//   CALL_FULL (FAILED_PRECONDITION)
+//   GROUP_CALL_ALREADY_ACTIVE (ALREADY_EXISTS)
+service CallsService {
+  // StartCall authorizes Conversation membership via svc-messaging, acquires per-Account
+  // busy locks in Valkey, persists a RINGING (DM) or ACTIVE (Group) call, mints a minimal-grant
+  // LiveKit token for the caller, and notifies peer devices via realtime and VoIP/alert push.
+  rpc StartCall(StartCallRequest) returns (StartCallResponse);
+
+  // MarkRinging records callee receipt while RINGING (DM) and notifies the caller over realtime.
+  rpc MarkRinging(MarkRingingRequest) returns (MarkRingingResponse);
+
+  // AcceptCall atomically transitions RINGING -> ACTIVE (DM), extends busy locks to the active
+  // TTL window, mints a fresh active-call LiveKit token, and notifies caller + other callee devices.
+  rpc AcceptCall(AcceptCallRequest) returns (AcceptCallResponse);
+
+  // DeclineCall atomically transitions RINGING -> ENDED (DECLINED) (DM), releases busy locks,
+  // deletes the LiveKit room (best-effort), and notifies participants.
+  rpc DeclineCall(DeclineCallRequest) returns (DeclineCallResponse);
+
+  // CancelCall atomically transitions RINGING -> ENDED (CANCELLED) (DM) by the caller,
+  // releases busy locks, deletes the LiveKit room (best-effort), and sends WS + VoIP CANCEL.
+  rpc CancelCall(CancelCallRequest) returns (CancelCallResponse);
+
+  // EndCall atomically transitions ACTIVE -> ENDED (COMPLETED) (DM) by caller or accepted callee,
+  // releases busy locks, deletes the LiveKit room (best-effort), and notifies participants.
+  rpc EndCall(EndCallRequest) returns (EndCallResponse);
+
+  // HeartbeatCall renews the active per-Account busy lock (and group participant heartbeat).
+  rpc HeartbeatCall(HeartbeatCallRequest) returns (HeartbeatCallResponse);
+
+  // GetCall returns call metadata for authorized participants / conversation members.
+  rpc GetCall(GetCallRequest) returns (GetCallResponse);
+
+  // JoinCall admits an authorized Group member device into an ACTIVE Group Call (<= 32 cap),
+  // acquires the joiner's per-Account busy lock, mints a LiveKit token, and notifies participants.
+  rpc JoinCall(JoinCallRequest) returns (JoinCallResponse);
+
+  // LeaveCall removes a participant device from an ACTIVE Group Call, releases its busy lock,
+  // notifies remaining participants, and ends the call + deletes the LiveKit room when 0 remain.
+  rpc LeaveCall(LeaveCallRequest) returns (LeaveCallResponse);
+
+  // GetActiveGroupCall returns the currently ACTIVE Group Call for a conversation (if any)
+  // for an authorized member device.
+  rpc GetActiveGroupCall(GetActiveGroupCallRequest) returns (GetActiveGroupCallResponse);
+
+  // EvictParticipants is an internal RPC invoked by svc-groups on member removal / leave to
+  // evict devices from any active Group Call in that conversation and from LiveKit.
+  rpc EvictParticipants(EvictParticipantsRequest) returns (EvictParticipantsResponse);
+}
+
+enum CallKind {
+  CALL_KIND_UNSPECIFIED = 0;
+  CALL_KIND_DM = 1;
+  CALL_KIND_GROUP = 2;
+}
+
+enum CallType {
+  CALL_TYPE_UNSPECIFIED = 0;
+  CALL_TYPE_AUDIO = 1;
+  CALL_TYPE_VIDEO = 2;
+}
+
+enum CallState {
+  CALL_STATE_UNSPECIFIED = 0;
+  CALL_STATE_RINGING = 1;
+  CALL_STATE_ACTIVE = 2;
+  CALL_STATE_ENDED = 3;
+}
+
+enum CallEndReason {
+  CALL_END_REASON_UNSPECIFIED = 0;
+  CALL_END_REASON_COMPLETED = 1;
+  CALL_END_REASON_DECLINED = 2;
+  CALL_END_REASON_CANCELLED = 3;
+  CALL_END_REASON_MISSED = 4;
+}
+
+message CallParticipant {
+  string account_id = 1;
+  string device_id = 2;
+  int64 joined_at_ms = 3;
+}
+
+message StartCallRequest {
+  string conversation_id = 1;
+  string caller_account_id = 2;
+  string caller_device_id = 3;
+  CallType call_type = 4;
+  uint32 mls_epoch = 5;
+}
+
+message StartCallResponse {
+  string call_id = 1;
+  string room_name = 2;
+  string livekit_url = 3;
+  string livekit_token = 4;
+  int64 expires_at_ms = 5;
+  CallState state = 6;
+  CallKind kind = 7;
+  repeated CallParticipant participants = 8;
+}
+
+message MarkRingingRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message MarkRingingResponse {}
+
+message AcceptCallRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message AcceptCallResponse {
+  string call_id = 1;
+  string room_name = 2;
+  string livekit_url = 3;
+  string livekit_token = 4;
+  uint32 mls_epoch = 5;
+}
+
+message DeclineCallRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message DeclineCallResponse {}
+
+message CancelCallRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message CancelCallResponse {}
+
+message EndCallRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+  // Why the participant hung up, when it was not a plain hang-up ("e2ee_required"); empty otherwise.
+  // Forwarded to the other participants on the call.ended frame.
+  string cause = 4;
+}
+
+message EndCallResponse {}
+
+message HeartbeatCallRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message HeartbeatCallResponse {}
+
+message GetCallRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message GetCallResponse {
+  string call_id = 1;
+  string conversation_id = 2;
+  CallType call_type = 3;
+  CallState state = 4;
+  CallEndReason end_reason = 5;
+  uint32 mls_epoch = 6;
+  int64 started_at_ms = 7;
+  int64 answered_at_ms = 8;
+  int64 ended_at_ms = 9;
+  CallKind kind = 10;
+  repeated CallParticipant participants = 11;
+}
+
+message JoinCallRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message JoinCallResponse {
+  string call_id = 1;
+  string conversation_id = 2;
+  CallType call_type = 3;
+  string room_name = 4;
+  string livekit_url = 5;
+  string livekit_token = 6;
+  uint32 mls_epoch = 7;
+  repeated CallParticipant participants = 8;
+}
+
+message LeaveCallRequest {
+  string call_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message LeaveCallResponse {
+  bool call_ended = 1;
+  int32 remaining_participants = 2;
+}
+
+message GetActiveGroupCallRequest {
+  string conversation_id = 1;
+  string account_id = 2;
+  string device_id = 3;
+}
+
+message ActiveGroupCallSummary {
+  string call_id = 1;
+  string conversation_id = 2;
+  CallType call_type = 3;
+  uint32 mls_epoch = 4;
+  int64 started_at_ms = 5;
+  repeated CallParticipant participants = 6;
+}
+
+message GetActiveGroupCallResponse {
+  optional ActiveGroupCallSummary active_call = 1;
+}
+
+message EvictParticipantsRequest {
+  string conversation_id = 1;
+  repeated string device_ids = 2;
+  string reason = 3;
+}
+
+message EvictParticipantsResponse {
+  int32 evicted_count = 1;
+  bool call_ended = 2;
+}

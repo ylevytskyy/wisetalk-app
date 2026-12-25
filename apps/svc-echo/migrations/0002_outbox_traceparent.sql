@@ -1,0 +1,1 @@
+ALTER TABLE "echo"."outbox" ADD COLUMN "traceparent" text;

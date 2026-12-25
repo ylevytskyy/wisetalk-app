@@ -1,0 +1,12 @@
+{
+  "name": "tools-lint-boundaries",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "tools/lint-boundaries/src",
+  "projectType": "library",
+  "tags": ["type:util", "scope:shared"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run", "cwd": "tools/lint-boundaries" } },
+    "build": { "executor": "nx:run-commands", "options": { "command": "echo \"tools-lint-boundaries: nothing to build\"" } }
+  }
+}

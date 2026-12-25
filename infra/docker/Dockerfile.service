@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1.7
+# Production multi-stage Dockerfile for any WiseTalk backend service
+# (edge, realtime, svc-identity, svc-keys, svc-contacts, svc-messaging,
+#  svc-media, svc-calls, svc-notifications, svc-groups).
+#
+# Build (after `nx build <app>`):
+#   docker build -f infra/docker/Dockerfile.service --build-arg APP_NAME=edge -t wisetalk-edge:latest .
+
+ARG NODE_IMAGE=node:24-slim
+
+FROM ${NODE_IMAGE} AS deps
+
+WORKDIR /app
+
+# Native build toolchain in case @confluentinc/kafka-javascript falls back to source build (e.g. ARM64).
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 make g++ ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN corepack enable
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+
+# Install ONLY root backend production dependencies (excludes apps/mobile and apps/ui-kit).
+RUN pnpm install --prod --frozen-lockfile --filter @wisetalk/source
+
+FROM ${NODE_IMAGE} AS runtime
+
+ARG APP_NAME
+RUN test -n "${APP_NAME}" || (echo "ERROR: APP_NAME build-arg is required" >&2 && exit 1)
+
+RUN groupadd --gid 10001 wisetalk \
+  && useradd --uid 10001 --gid 10001 --home-dir /app --no-create-home --shell /usr/sbin/nologin wisetalk
+
+WORKDIR /app
+
+COPY --from=deps /app/package.json ./package.json
+COPY --from=deps /app/node_modules ./node_modules
+COPY dist/apps/${APP_NAME} ./dist/apps/${APP_NAME}
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    APP_NAME=${APP_NAME}
+
+USER 10001
+
+CMD ["sh", "-c", "exec node dist/apps/${APP_NAME}/main.mjs"]

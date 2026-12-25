@@ -1,0 +1,12 @@
+{
+  "name": "tools-license-check",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "tools/license-check/src",
+  "projectType": "library",
+  "tags": ["type:util", "scope:shared"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "vitest run", "cwd": "tools/license-check" } },
+    "build": { "executor": "nx:run-commands", "options": { "command": "echo \"tools-license-check: nothing to build\"" } }
+  }
+}

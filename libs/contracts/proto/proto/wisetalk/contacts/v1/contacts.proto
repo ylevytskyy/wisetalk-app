@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package wisetalk.contacts.v1;
+
+// ContactsService implements privacy-preserving OPRF Contact Discovery (RFC 9497, ristretto255-SHA512; ADR 0010).
+// Plaintext phone numbers are never stored or logged.
+//
+// Failures carry a code in the status details:
+//   INVALID_REQUEST (INVALID_ARGUMENT)
+//   BATCH_TOO_LARGE (INVALID_ARGUMENT)
+//   RATE_LIMITED (RESOURCE_EXHAUSTED)
+service ContactsService {
+  // IndexAccount evaluates the server OPRF directly on a normalized E.164 phone number transiently
+  // supplied by svc-identity during VerifyCode, upserts (token_prefix, token, account_id), and
+  // immediately discards the plaintext phone number.
+  rpc IndexAccount(IndexAccountRequest) returns (IndexAccountResponse);
+
+  // EvaluateBlinded enforces batch size <= 500 (BATCH_TOO_LARGE) and daily Valkey sliding-window
+  // quota <= 2,000 elements/24h per account_id (RATE_LIMITED) before running OPRF evaluation.
+  rpc EvaluateBlinded(EvaluateBlindedRequest) returns (EvaluateBlindedResponse);
+
+  // LookupPrefixBuckets returns directory entries matching the requested 2-byte hex token prefixes,
+  // enriched with active device_ids from svc-identity, so the client matches finalized OPRF tokens locally.
+  rpc LookupPrefixBuckets(LookupPrefixBucketsRequest) returns (LookupPrefixBucketsResponse);
+}
+
+message IndexAccountRequest {
+  string account_id = 1;
+  // Transient normalized E.164 phone number; evaluated immediately and never stored or logged.
+  string phone = 2;
+}
+
+message IndexAccountResponse {}
+
+message EvaluateBlindedRequest {
+  string account_id = 1;
+  // 32-byte Ristretto255 blinded elements (at most 500 per request).
+  repeated bytes blinded_elements = 2;
+}
+
+message EvaluateBlindedResponse {
+  // 32-byte Ristretto255 evaluated elements, in the same order as blinded_elements.
+  repeated bytes evaluated_elements = 1;
+}
+
+message LookupPrefixBucketsRequest {
+  string account_id = 1;
+  // 4-character lowercase hex prefixes (first 2 bytes of the 64-byte OPRF token; at most 500 per request).
+  repeated string prefixes = 2;
+}
+
+message ContactDirectoryEntry {
+  // Full 64-byte OPRF token.
+  bytes token = 1;
+  string account_id = 2;
+  // Active (non-revoked) Device IDs of this Account.
+  repeated string device_ids = 3;
+}
+
+message LookupPrefixBucketsResponse {
+  repeated ContactDirectoryEntry entries = 1;
+}

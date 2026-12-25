@@ -1,0 +1,187 @@
+syntax = "proto3";
+
+package wisetalk.media.v1;
+
+// MediaService orchestrates presigned S3 single-PUT and resumable Multipart uploads
+// and conversation-scoped presigned downloads for E2EE Media Blobs.
+// It never stores or logs MIME types, filenames, or plaintext attachment metadata.
+//
+// Failures carry a code in the status details:
+//   INVALID_REQUEST (INVALID_ARGUMENT)
+//   NOT_A_MEMBER (PERMISSION_DENIED)
+//   FORBIDDEN (PERMISSION_DENIED)
+//   BLOB_NOT_FOUND (NOT_FOUND)
+//   BLOB_EXPIRED (FAILED_PRECONDITION)
+//   BLOB_TOO_LARGE (INVALID_ARGUMENT)
+//   QUOTA_EXCEEDED (RESOURCE_EXHAUSTED)
+//   SIZE_MISMATCH (INVALID_ARGUMENT)
+//   INVALID_STATE (FAILED_PRECONDITION)
+service MediaService {
+  // InitUpload validates conversation membership, size caps, and daily Account quota,
+  // then returns either a single-PUT presigned URL (<= 5 MiB) or multipart metadata (> 5 MiB).
+  rpc InitUpload(InitUploadRequest) returns (InitUploadResponse);
+
+  // GetUploadPartUrls mints presigned UploadPart PUT URLs for the requested 1-based part numbers.
+  rpc GetUploadPartUrls(GetUploadPartUrlsRequest) returns (GetUploadPartUrlsResponse);
+
+  // GetUploadStatus reports upload state and already-uploaded parts from S3 ListParts for resume.
+  rpc GetUploadStatus(GetUploadStatusRequest) returns (GetUploadStatusResponse);
+
+  // CompleteUpload verifies actual S3 size against declared size and cap, finalizes the upload,
+  // and sets the 30-day store-and-forward TTL.
+  rpc CompleteUpload(CompleteUploadRequest) returns (CompleteUploadResponse);
+
+  // AbortUpload cancels an in-progress upload, cleaning up S3 parts/objects and DB state.
+  rpc AbortUpload(AbortUploadRequest) returns (AbortUploadResponse);
+
+  // GetDownloadUrl verifies conversation membership and mints a short-lived presigned GET URL.
+  rpc GetDownloadUrl(GetDownloadUrlRequest) returns (GetDownloadUrlResponse);
+
+  // InitTransferUpload creates a short-lived (15 min TTL) history-transfer blob record scoped to
+  // (account_id, owner_device_id, target_device_id) and returns a presigned single-PUT upload URL (M9).
+  rpc InitTransferUpload(InitTransferUploadRequest) returns (InitTransferUploadResponse);
+
+  // GetTransferDownloadUrl authorizes target_device_id and mints a short-lived presigned GET URL (M9).
+  rpc GetTransferDownloadUrl(GetTransferDownloadUrlRequest) returns (GetTransferDownloadUrlResponse);
+
+  // AckTransferBlob verifies target_device_id and immediately deletes the S3 object and metadata row (M9).
+  rpc AckTransferBlob(AckTransferBlobRequest) returns (AckTransferBlobResponse);
+}
+
+enum MediaClass {
+  MEDIA_CLASS_UNSPECIFIED = 0;
+  MEDIA_CLASS_SMALL = 1;
+  MEDIA_CLASS_LARGE = 2;
+}
+
+enum UploadMode {
+  UPLOAD_MODE_UNSPECIFIED = 0;
+  UPLOAD_MODE_SINGLE = 1;
+  UPLOAD_MODE_MULTIPART = 2;
+}
+
+enum UploadState {
+  UPLOAD_STATE_UNSPECIFIED = 0;
+  UPLOAD_STATE_UPLOADING = 1;
+  UPLOAD_STATE_READY = 2;
+  UPLOAD_STATE_ABORTED = 3;
+  UPLOAD_STATE_FAILED = 4;
+}
+
+message InitUploadRequest {
+  string conversation_id = 1;
+  string owner_account_id = 2;
+  string owner_device_id = 3;
+  int64 ciphertext_size_bytes = 4;
+  MediaClass media_class = 5;
+}
+
+message InitUploadResponse {
+  string blob_id = 1;
+  UploadMode upload_mode = 2;
+  string upload_url = 3;
+  int32 part_size_bytes = 4;
+  int32 part_count = 5;
+  int64 expires_at_ms = 6;
+}
+
+message GetUploadPartUrlsRequest {
+  string blob_id = 1;
+  string requester_device_id = 2;
+  repeated int32 part_numbers = 3;
+}
+
+message PartUploadUrl {
+  int32 part_number = 1;
+  string url = 2;
+  int64 expires_at_ms = 3;
+}
+
+message GetUploadPartUrlsResponse {
+  repeated PartUploadUrl urls = 1;
+}
+
+message GetUploadStatusRequest {
+  string blob_id = 1;
+  string requester_device_id = 2;
+}
+
+message UploadedPart {
+  int32 part_number = 1;
+  string etag = 2;
+  int64 size_bytes = 3;
+}
+
+message GetUploadStatusResponse {
+  string blob_id = 1;
+  UploadState upload_state = 2;
+  UploadMode upload_mode = 3;
+  repeated UploadedPart uploaded_parts = 4;
+}
+
+message CompletedPart {
+  int32 part_number = 1;
+  string etag = 2;
+}
+
+message CompleteUploadRequest {
+  string blob_id = 1;
+  string requester_device_id = 2;
+  repeated CompletedPart parts = 3;
+}
+
+message CompleteUploadResponse {
+  string blob_id = 1;
+  int64 expires_at_ms = 2;
+}
+
+message AbortUploadRequest {
+  string blob_id = 1;
+  string requester_device_id = 2;
+}
+
+message AbortUploadResponse {}
+
+message GetDownloadUrlRequest {
+  string blob_id = 1;
+  string requester_device_id = 2;
+}
+
+message GetDownloadUrlResponse {
+  string download_url = 1;
+  int64 ciphertext_size_bytes = 2;
+  int64 expires_at_ms = 3;
+}
+
+message InitTransferUploadRequest {
+  string account_id = 1;
+  string owner_device_id = 2;
+  string target_device_id = 3;
+  int64 ciphertext_size_bytes = 4;
+}
+
+message InitTransferUploadResponse {
+  string transfer_id = 1;
+  string upload_url = 2;
+  int64 expires_at_ms = 3;
+}
+
+message GetTransferDownloadUrlRequest {
+  string transfer_id = 1;
+  string account_id = 2;
+  string requester_device_id = 3;
+}
+
+message GetTransferDownloadUrlResponse {
+  string download_url = 1;
+  int64 ciphertext_size_bytes = 2;
+  int64 expires_at_ms = 3;
+}
+
+message AckTransferBlobRequest {
+  string transfer_id = 1;
+  string account_id = 2;
+  string requester_device_id = 3;
+}
+
+message AckTransferBlobResponse {}

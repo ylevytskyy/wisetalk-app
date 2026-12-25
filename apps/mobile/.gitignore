@@ -1,0 +1,9 @@
+# Continuous native generation: ios/ and android/ are prebuild output, never committed.
+/ios/
+/android/
+.expo/
+expo-env.d.ts
+.metro-health-check*
+# Playwright output (mobile:theme-e2e)
+test-results/
+playwright-report/

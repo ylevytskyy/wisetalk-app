@@ -1,0 +1,13 @@
+{
+  "name": "ui-tokens",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "libs/ui/tokens/src",
+  "projectType": "library",
+  "tags": ["type:ui", "scope:client"],
+  "targets": {
+    "lint": { "executor": "@nx/eslint:lint" },
+    "test": { "executor": "nx:run-commands", "options": { "command": "pnpm exec jest", "cwd": "libs/ui/tokens" } },
+    "typecheck": { "executor": "nx:run-commands", "options": { "command": "pnpm exec tsc -p tsconfig.json", "cwd": "libs/ui/tokens" } },
+    "build": { "executor": "nx:noop", "dependsOn": ["typecheck"] }
+  }
+}

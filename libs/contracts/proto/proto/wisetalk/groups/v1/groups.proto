@@ -1,0 +1,372 @@
+syntax = "proto3";
+
+package wisetalk.groups.v1;
+
+// GroupsService is the hybrid role, invite-link, opaque E2EE metadata, and GroupInfo
+// authority for WiseTalk Groups (ADR 0013). It never sees plaintext group titles,
+// descriptions, avatars, or message content, and orchestrates svc-messaging one-way
+// over internal authenticated gRPC.
+//
+// Failures carry a code in the status details:
+//   INVALID_REQUEST (INVALID_ARGUMENT)
+//   GROUP_SIZE_LIMIT (INVALID_ARGUMENT)
+//   GROUP_EXISTS (ALREADY_EXISTS)
+//   GROUP_NOT_FOUND (NOT_FOUND)
+//   INVITE_NOT_FOUND (NOT_FOUND)
+//   NOT_A_MEMBER (PERMISSION_DENIED)
+//   ADMIN_REQUIRED (PERMISSION_DENIED)
+//   EPOCH_CONFLICT (FAILED_PRECONDITION)
+//   META_VERSION_CONFLICT (FAILED_PRECONDITION)
+//   GROUP_CLOSED (FAILED_PRECONDITION)
+//   INVITE_REVOKED (FAILED_PRECONDITION)
+//   INVITE_EXPIRED (FAILED_PRECONDITION)
+//   INVITE_EXHAUSTED (FAILED_PRECONDITION)
+service GroupsService {
+  // CreateGroup registers a new Group with the creator as ADMIN, persists opaque
+  // encrypted_metadata and initial group_info, and creates the underlying
+  // kind='group' Conversation in svc-messaging.
+  rpc CreateGroup(CreateGroupRequest) returns (CreateGroupResponse);
+
+  // GetGroup returns GroupDetails (members enriched with device identity public keys,
+  // opaque encrypted_metadata, latest group_info, and active invites for Admins).
+  rpc GetGroup(GetGroupRequest) returns (GetGroupResponse);
+
+  // ListMyGroups lists all Groups the calling Account currently belongs to.
+  rpc ListMyGroups(ListMyGroupsRequest) returns (ListMyGroupsResponse);
+
+  // AddMembers enforces ADMIN_REQUIRED and size caps (<= 256 Accounts / <= 1,280 Devices),
+  // submits the MLS Add Commit + Welcomes to svc-messaging, and persists new MEMBERs + group_info.
+  rpc AddMembers(AddMembersRequest) returns (AddMembersResponse);
+
+  // RemoveMember enforces ADMIN_REQUIRED, submits the MLS Remove Commit to svc-messaging,
+  // removes the target Account from the Group, and stores updated group_info.
+  rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
+
+  // LeaveGroup removes the calling Account from the Group. If the leaving Account is the
+  // last ADMIN while other members remain, the longest-standing remaining MEMBER is
+  // atomically promoted to ADMIN; if no members remain, the Group is marked closed.
+  rpc LeaveGroup(LeaveGroupRequest) returns (LeaveGroupResponse);
+
+  // UpdateMemberRole promotes a MEMBER to ADMIN or demotes an ADMIN to MEMBER
+  // (enforcing ADMIN_REQUIRED and preventing demotion of the sole remaining ADMIN).
+  rpc UpdateMemberRole(UpdateMemberRoleRequest) returns (UpdateMemberRoleResponse);
+
+  // UpdateGroupMetadata enforces ADMIN_REQUIRED and monotonic meta_version CAS,
+  // storing opaque AEAD encrypted_metadata (<= 64 KiB).
+  rpc UpdateGroupMetadata(UpdateGroupMetadataRequest) returns (UpdateGroupMetadataResponse);
+
+  // SubmitGroupCommit authorizes a member self-update / key-rotation Commit on the Group,
+  // forwards it to svc-messaging, and updates stored group_info for the new epoch.
+  rpc SubmitGroupCommit(SubmitGroupCommitRequest) returns (SubmitGroupCommitResponse);
+
+  // CreateInviteLink enforces ADMIN_REQUIRED, generates a revocable invite token
+  // (storing only its SHA-256 hash), and returns the raw token once to the caller.
+  rpc CreateInviteLink(CreateInviteLinkRequest) returns (CreateInviteLinkResponse);
+
+  // RevokeInviteLink enforces ADMIN_REQUIRED and marks an invite link revoked.
+  rpc RevokeInviteLink(RevokeInviteLinkRequest) returns (RevokeInviteLinkResponse);
+
+  // PreviewInviteLink validates an active invite token and returns opaque encrypted_metadata,
+  // member_count, current_epoch, and latest group_info so the joiner can preview locally
+  // (using the URL #fragment groupMetaKey) and build an MLS External Commit.
+  rpc PreviewInviteLink(PreviewInviteLinkRequest) returns (PreviewInviteLinkResponse);
+
+  // JoinByInviteLink validates an active invite token, atomically increments use_count,
+  // forwards the joiner's MLS External Commit to svc-messaging, adds the joiner as MEMBER,
+  // and stores the resulting group_info.
+  rpc JoinByInviteLink(JoinByInviteLinkRequest) returns (JoinByInviteLinkResponse);
+
+  // AddOwnDevice allows any active Group member (ADMIN or MEMBER) to add another active Device
+  // belonging to their own Account to the Group's MLS epoch without emitting member-join events (M9).
+  rpc AddOwnDevice(AddOwnDeviceRequest) returns (AddOwnDeviceResponse);
+
+  // RemoveOwnDevice allows any active Group member (ADMIN or MEMBER) to remove a Device
+  // belonging to their own Account from the Group's MLS epoch (verified via svc-messaging membership
+  // so already-revoked devices can still be removed after self-logout) (M9).
+  rpc RemoveOwnDevice(RemoveOwnDeviceRequest) returns (RemoveOwnDeviceResponse);
+}
+
+enum GroupRole {
+  GROUP_ROLE_UNSPECIFIED = 0;
+  GROUP_ROLE_ADMIN = 1;
+  GROUP_ROLE_MEMBER = 2;
+}
+
+message GroupDeviceInput {
+  string device_id = 1;
+  string account_id = 2;
+}
+
+message GroupTargetedEnvelope {
+  string envelope_id = 1;
+  string recipient_device_id = 2;
+  bytes payload = 3;
+}
+
+message GroupDevice {
+  string device_id = 1;
+  // Raw 32-byte Ed25519 identity public key (matching OpenMLS BasicCredential).
+  bytes identity_public_key = 2;
+}
+
+message GroupMember {
+  string account_id = 1;
+  GroupRole role = 2;
+  int64 joined_at_ms = 3;
+  repeated GroupDevice devices = 4;
+}
+
+message GroupInvite {
+  string invite_id = 1;
+  string created_by_account_id = 2;
+  int64 created_at_ms = 3;
+  // Unix milliseconds; 0 means no expiration.
+  int64 expires_at_ms = 4;
+  // 0 means unlimited uses.
+  uint32 max_uses = 5;
+  uint32 use_count = 6;
+  // Unix milliseconds; 0 means not revoked.
+  int64 revoked_at_ms = 7;
+}
+
+message GroupDetails {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  uint32 meta_version = 3;
+  bytes encrypted_metadata = 4;
+  bytes group_info = 5;
+  repeated GroupMember members = 6;
+  repeated GroupInvite active_invites = 7;
+  bool closed = 8;
+  int64 created_at_ms = 9;
+}
+
+message GroupSummary {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  uint32 meta_version = 3;
+  bytes encrypted_metadata = 4;
+  uint32 member_count = 5;
+  GroupRole my_role = 6;
+  bool closed = 7;
+  int64 created_at_ms = 8;
+}
+
+message CreateGroupRequest {
+  string conversation_id = 1;
+  string creator_account_id = 2;
+  string creator_device_id = 3;
+  uint64 initial_epoch = 4;
+  repeated GroupDeviceInput members = 5;
+  repeated GroupTargetedEnvelope welcomes = 6;
+  bytes encrypted_metadata = 7;
+  bytes group_info = 8;
+}
+
+message CreateGroupResponse {
+  GroupDetails group = 1;
+}
+
+message GetGroupRequest {
+  string conversation_id = 1;
+  string requester_account_id = 2;
+  string requester_device_id = 3;
+}
+
+message GetGroupResponse {
+  GroupDetails group = 1;
+}
+
+message ListMyGroupsRequest {
+  string account_id = 1;
+}
+
+message ListMyGroupsResponse {
+  repeated GroupSummary groups = 1;
+}
+
+message AddMembersRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  string actor_device_id = 3;
+  uint64 expected_epoch = 4;
+  string envelope_id = 5;
+  bytes commit_payload = 6;
+  repeated GroupTargetedEnvelope welcomes = 7;
+  repeated GroupDeviceInput add_members = 8;
+  bytes group_info = 9;
+}
+
+message AddMembersResponse {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  uint32 delivered_count = 3;
+}
+
+message RemoveMemberRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  string actor_device_id = 3;
+  string target_account_id = 4;
+  uint64 expected_epoch = 5;
+  string envelope_id = 6;
+  bytes commit_payload = 7;
+  repeated string remove_device_ids = 8;
+  bytes group_info = 9;
+}
+
+message RemoveMemberResponse {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  uint32 delivered_count = 3;
+}
+
+message LeaveGroupRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  string actor_device_id = 3;
+  uint64 expected_epoch = 4;
+  string envelope_id = 5;
+  bytes commit_payload = 6;
+  repeated string remove_device_ids = 7;
+  bytes group_info = 8;
+}
+
+message LeaveGroupResponse {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  string promoted_admin_account_id = 3;
+  bool group_closed = 4;
+}
+
+message UpdateMemberRoleRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  string target_account_id = 3;
+  GroupRole role = 4;
+}
+
+message UpdateMemberRoleResponse {
+  string conversation_id = 1;
+  string target_account_id = 2;
+  GroupRole role = 3;
+}
+
+message UpdateGroupMetadataRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  uint32 expected_meta_version = 3;
+  bytes encrypted_metadata = 4;
+}
+
+message UpdateGroupMetadataResponse {
+  string conversation_id = 1;
+  uint32 meta_version = 2;
+}
+
+message SubmitGroupCommitRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  string actor_device_id = 3;
+  uint64 expected_epoch = 4;
+  string envelope_id = 5;
+  bytes commit_payload = 6;
+  bytes group_info = 7;
+}
+
+message SubmitGroupCommitResponse {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  uint32 delivered_count = 3;
+}
+
+message CreateInviteLinkRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  // Unix milliseconds; 0 means no expiration.
+  int64 expires_at_ms = 3;
+  // 0 means unlimited uses.
+  uint32 max_uses = 4;
+}
+
+message CreateInviteLinkResponse {
+  string invite_id = 1;
+  string token = 2;
+  int64 expires_at_ms = 3;
+  uint32 max_uses = 4;
+}
+
+message RevokeInviteLinkRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  string invite_id = 3;
+}
+
+message RevokeInviteLinkResponse {
+  string invite_id = 1;
+  int64 revoked_at_ms = 2;
+}
+
+message PreviewInviteLinkRequest {
+  string token = 1;
+  string requester_account_id = 2;
+}
+
+message PreviewInviteLinkResponse {
+  string conversation_id = 1;
+  bytes encrypted_metadata = 2;
+  uint32 meta_version = 3;
+  uint32 member_count = 4;
+  bytes group_info = 5;
+  uint64 current_epoch = 6;
+  bool already_member = 7;
+}
+
+message JoinByInviteLinkRequest {
+  string token = 1;
+  string joiner_account_id = 2;
+  string joiner_device_id = 3;
+  uint64 expected_epoch = 4;
+  string envelope_id = 5;
+  bytes commit_payload = 6;
+  bytes group_info = 7;
+}
+
+message JoinByInviteLinkResponse {
+  GroupDetails group = 1;
+}
+
+message AddOwnDeviceRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  string actor_device_id = 3;
+  string target_device_id = 4;
+  uint64 expected_epoch = 5;
+  string envelope_id = 6;
+  bytes commit_payload = 7;
+  GroupTargetedEnvelope welcome = 8;
+  bytes group_info = 9;
+}
+
+message AddOwnDeviceResponse {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  uint32 delivered_count = 3;
+}
+
+message RemoveOwnDeviceRequest {
+  string conversation_id = 1;
+  string actor_account_id = 2;
+  string actor_device_id = 3;
+  string target_device_id = 4;
+  uint64 expected_epoch = 5;
+  string envelope_id = 6;
+  bytes commit_payload = 7;
+  bytes group_info = 8;
+}
+
+message RemoveOwnDeviceResponse {
+  string conversation_id = 1;
+  uint64 epoch = 2;
+  uint32 delivered_count = 3;
+}
