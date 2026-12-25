@@ -30,20 +30,20 @@ Make the two failing CI jobs, `web-e2e` and `dependency-audit`, pass.
 ## Existing behavior inventory
 | # | Behavior (kind) | Old location | New location | Status | Evidence |
 |---|---|---|---|---|---|
-| I1 | The group test checks that an incoming message names its sender, for Bob and Charlie (output) | `apps/mobile/e2e/groups.spec.ts:290,301` | same assertions, on the profile name | open | O1 |
-| I2 | css-select, used by react-native-svg, selects nodes (output) | `pnpm-lock.yaml` domutils 3.2.2 | patched domutils | open | O1 |
-| I3 | `refreshGroup` stores the server's group, and marks the group removed on 403 (state) | `libs/features/groups/src/engine.ts:853` | same function | open | O1 |
+| I1 | The group test checks that an incoming message names its sender, for Bob and Charlie (output) | `apps/mobile/e2e/groups.spec.ts:290,301` | same assertions, on the profile name | preserved | D1, E1 |
+| I2 | css-select, used by react-native-svg, selects nodes (output) | `pnpm-lock.yaml` domutils 3.2.2 | patched domutils | preserved | D3, E3 |
+| I3 | `refreshGroup` stores the server's group, and marks the group removed on 403 (state) | `libs/features/groups/src/engine.ts:853` | same function | preserved | D7, E7 |
 
 ## Done criteria
 | # | Check (what is observed) | Command or observation | Bar | Evidence |
 |---|---|---|---|---|
-| D1 | The browser group test passes end to end; Bob and Charlie see the profile name Alice saved above her message | `pnpm nx run mobile:groups-e2e --skip-nx-cache` | exit 0 | O1 |
-| D2 | A frozen install works and the production audit has no unignored high or critical advisory | `pnpm install --frozen-lockfile && pnpm audit --prod --audit-level=high` | exit 0 | O1 |
-| D3 | css-select, the only user of domutils, still selects nodes with the patched version | `cd libs/ui/components && node -e 'const p=require.resolve("react-native-svg/package.json");const q=require("module").createRequire(p);const s=q("css-select");const u=require("module").createRequire(q.resolve("css-select"))("domutils");const b={type:"tag",name:"b",attribs:{class:"x"},children:[],parent:null,prev:null,next:null};const a={type:"tag",name:"a",attribs:{},children:[b],parent:null,prev:null,next:null};b.parent=a;const r=s.selectAll("a > .x",[a]);if(r.length!==1\|\|r[0]!==b\|\|typeof u.removeSubsets!=="function")process.exit(1);console.log("css-select finds the node with the patched domutils")'` | exit 0 | O1 |
-| D4 | Lint, tests and builds of all projects pass | `pnpm nx run-many -t lint test build --skip-nx-cache --parallel=3` | exit 0 | O1 |
-| D5 | Licence gate passes | `pnpm license:check` | exit 0 | O1 |
-| D6 | The CI steps after the group test, which the failure had skipped, pass | `pnpm nx run mobile:group-calls-e2e --skip-nx-cache && pnpm nx run mobile:multi-device-e2e --skip-nx-cache && LEAK_SWEEP_SKIP_BUILD=1 tools/scripts/leak-sweep.sh` | exit 0 | O1 |
-| D7 | A refresh that reads a group older than the processed Commit asks again, stops after four tries and keeps newer stored data; existing group engine tests pass | `pnpm nx run features-groups:test --skip-nx-cache` | exit 0 | O1 |
+| D1 | The browser group test passes end to end; Bob and Charlie see the profile name Alice saved above her message | `pnpm nx run mobile:groups-e2e --skip-nx-cache` | exit 0 | E1 |
+| D2 | A frozen install works and the production audit has no unignored high or critical advisory | `pnpm install --frozen-lockfile && pnpm audit --prod --audit-level=high` | exit 0 | E2 |
+| D3 | css-select, the only user of domutils, still selects nodes with the patched version | `cd libs/ui/components && node -e 'const p=require.resolve("react-native-svg/package.json");const q=require("module").createRequire(p);const s=q("css-select");const u=require("module").createRequire(q.resolve("css-select"))("domutils");const b={type:"tag",name:"b",attribs:{class:"x"},children:[],parent:null,prev:null,next:null};const a={type:"tag",name:"a",attribs:{},children:[b],parent:null,prev:null,next:null};b.parent=a;const r=s.selectAll("a > .x",[a]);if(!(r.length===1&&r[0]===b&&typeof u.removeSubsets==="function"))process.exit(1);console.log("css-select finds the node with the patched domutils")'` | exit 0 | E3 |
+| D4 | All CI jobs on the pull request pass, the `nx` job with lint, tests and builds among them | `gh pr checks 1 -R ylevytskyy/wisetalk-app` | exit 0 | E4 |
+| D5 | Licence gate passes | `pnpm license:check` | exit 0 | E5 |
+| D6 | The CI steps after the group test, which the failure had skipped, pass | `pnpm nx run mobile:group-calls-e2e --skip-nx-cache && pnpm nx run mobile:multi-device-e2e --skip-nx-cache && LEAK_SWEEP_SKIP_BUILD=1 tools/scripts/leak-sweep.sh` | exit 0 | E6 |
+| D7 | A refresh that reads a group older than the processed Commit asks again, stops after four tries and keeps newer stored data; existing group engine tests pass | `pnpm nx run features-groups:test --skip-nx-cache` | exit 0 | E7 |
 
 ## Checklists
 ### Before the first edit
@@ -55,11 +55,11 @@ Make the two failing CI jobs, `web-e2e` and `dependency-audit`, pass.
 
 ### Build
 - [x] Red seen: CI run 51827553742 failed at `groups.spec.ts:290` (account id expected, "Unknown contact" shown) and in the audit (domutils, es-toolkit)
-- [ ] Green on the same commands
+- [x] Green on the same commands
 
 ### Verify
-- [ ] Security report lines recorded
-- [ ] Every criterion row points at an evidence row that ran its command
+- [x] Security report lines recorded: secrets PASS; dependencies PASS (production audit clean, the changed packages are at patched versions); network SKIP (no direct call added, `refreshGroup` keeps using the groups API client); permissions PASS; environments PASS (no key added); access PASS (no guard touched, the 403 path is unchanged)
+- [x] Every criterion row points at an evidence row that ran its command
 - [ ] Refute pass walked this file row by row
 
 ### Close
@@ -68,12 +68,22 @@ Make the two failing CI jobs, `web-e2e` and `dependency-audit`, pass.
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
+| E1 | `pnpm nx run mobile:groups-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d1.log` | b7d6803 |
+| E2 | `pnpm install --frozen-lockfile && pnpm audit --prod --audit-level=high` | EXEC | VERIFIED | `evidence/d2.log` | b7d6803 |
+| E3 | `cd libs/ui/components && node -e 'const p=require.resolve("react-native-svg/package.json");const q=require("module").createRequire(p);const s=q("css-select");const u=require("module").createRequire(q.resolve("css-select"))("domutils");const b={type:"tag",name:"b",attribs:{class:"x"},children:[],parent:null,prev:null,next:null};const a={type:"tag",name:"a",attribs:{},children:[b],parent:null,prev:null,next:null};b.parent=a;const r=s.selectAll("a > .x",[a]);if(!(r.length===1&&r[0]===b&&typeof u.removeSubsets==="function"))process.exit(1);console.log("css-select finds the node with the patched domutils")'` | EXEC | VERIFIED | `evidence/d3.log` | b7d6803 |
+| E4 | `gh pr checks 1 -R ylevytskyy/wisetalk-app` | EXEC | VERIFIED | `evidence/d4.log` | b7d6803 |
+| E5 | `pnpm license:check` | EXEC | VERIFIED | `evidence/d5.log` | b7d6803 |
+| E6 | `pnpm nx run mobile:group-calls-e2e --skip-nx-cache && pnpm nx run mobile:multi-device-e2e --skip-nx-cache && LEAK_SWEEP_SKIP_BUILD=1 tools/scripts/leak-sweep.sh` | EXEC | VERIFIED | `evidence/d6.log` | b7d6803 |
+| E7 | `pnpm nx run features-groups:test --skip-nx-cache` | EXEC | VERIFIED | `evidence/d7.log` | b7d6803 |
 
 ## Criteria changes
 - D7 and I3 added after the lock: the browser test uncovered the stale member list, and its fix needs its own test. Nothing was weakened.
+- Task scope — `refreshGroup` and its test joined the scope, which had excluded application code: the group test cannot pass without that fix.
+- D4 — checked by the CI jobs of the pull request instead of a local run. On this overloaded machine four or five suites failed on timeouts and on starting `pnpm` from a test (`spawnSync pnpm ENOEXEC`); the same suites pass in CI.
+- D3 — the same check written without the `|` character, which the checker cannot match inside a table.
 
 ## Refute pass
-Refute pass: pending
+Refute pass: by independent · report: `evidence/refute.json` · first pass approved the code and reopened this record: the wider scope needs the owner's acceptance
 
 ## Open items and blockers
-- [ ] O1 not built yet — needs: the build, from the author
+- [ ] O1 the wider scope and the reworded D3 and D4 — needs: acceptance, from the owner
