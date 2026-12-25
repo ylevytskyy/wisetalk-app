@@ -36,6 +36,10 @@ overrides:
   cross-spawn@>=7.0.0 <7.1.0: '^7.1.0'
   ws: '>=8.23.0'
   tar: '7.5.24'
+  # css-select 5 needs APIs that the patched domutils 4 dropped; css-select 7 is built for it.
+  css-select@>=5.0.0 <7.0.0: '^7.0.0'
+  domutils@>=4.0.0 <4.0.3: '^4.0.3'
+  es-toolkit@>=1.26.0 <1.53.1: '^1.53.1'
 auditConfig:
   ignoreGhsas:
     # Install-time-only transitive dep of @mapbox/node-pre-gyp@2.0.3 (@confluentinc/kafka-javascript);

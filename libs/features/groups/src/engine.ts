@@ -29,6 +29,8 @@ import type {
 import { DEFAULT_INVITE_BASE_URL, formatInviteUrl, parseInviteUrl } from './invite-url';
 
 const MAX_EPOCH_CONFLICT_RETRIES = 3;
+/** Waits between `refreshGroup` attempts while the server is behind a Commit this device already processed. */
+const STALE_GROUP_RETRY_DELAYS_MS = [100, 200, 400, 800];
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -190,6 +192,7 @@ export interface GroupsEngineOptions {
   getOwnDeviceIds?: () => Promise<string[]>;
   now?: () => number;
   generateId?: () => string;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 function dtoMembersToStored(details: GroupDetailsDto): StoredGroupMember[] {
@@ -245,6 +248,7 @@ export class GroupsEngine {
   private readonly getOwnDeviceIds?: () => Promise<string[]>;
   private readonly now: () => number;
   private readonly generateId: () => string;
+  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(options: GroupsEngineOptions) {
     this.accountId = options.accountId;
@@ -264,6 +268,7 @@ export class GroupsEngine {
     this.getOwnDeviceIds = options.getOwnDeviceIds;
     this.now = options.now ?? Date.now;
     this.generateId = options.generateId ?? defaultGenerateId;
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   async createGroup(input: CreateGroupInput): Promise<StoredConversation> {
@@ -851,12 +856,20 @@ export class GroupsEngine {
   }
 
   async refreshGroup(conversationId: string): Promise<StoredConversation | null> {
-    const existing = await this.messageStore.getConversation(conversationId);
+    let existing = await this.messageStore.getConversation(conversationId);
     const token = await this.getAccessToken();
 
     let details: GroupDetailsDto;
     try {
       details = await this.groupsApi.getGroup(token, conversationId);
+      // The server delivers a Commit before it records the new members and epoch, so a refresh triggered by that
+      // Commit can still read the old member list.
+      for (const delayMs of STALE_GROUP_RETRY_DELAYS_MS) {
+        if (details.epoch >= (existing?.group?.epoch ?? 0)) break;
+        await this.sleep(delayMs);
+        existing = await this.messageStore.getConversation(conversationId);
+        details = await this.groupsApi.getGroup(token, conversationId);
+      }
     } catch (err) {
       if (isNotAMember(err) && existing?.group !== undefined) {
         const removedConv: StoredConversation = {

@@ -218,6 +218,7 @@ describe('GroupsEngine', () => {
     let latestServerGroup: GroupDetailsDto | null = null;
     const onGroupChanged = vi.fn();
     const syncMailbox = vi.fn(async () => undefined);
+    const sleep = vi.fn(async (_ms: number) => undefined);
 
     const groupsApi: GroupsApi = {
       createGroup: vi.fn(async (_tok, req) => {
@@ -378,6 +379,7 @@ describe('GroupsEngine', () => {
       syncMailbox,
       onGroupChanged,
       now: () => 2000,
+      sleep,
     });
 
     return {
@@ -391,6 +393,7 @@ describe('GroupsEngine', () => {
       mlsStateStore,
       onGroupChanged,
       syncMailbox,
+      sleep,
       getServerGroup: () => latestServerGroup,
       setServerGroup: (g: GroupDetailsDto) => {
         latestServerGroup = g;
@@ -566,6 +569,51 @@ describe('GroupsEngine', () => {
     const refreshed = await engine.refreshGroup(created.conversationId);
     expect(refreshed?.group?.removed).toBe(true);
     expect((await messageStore.getConversation(created.conversationId))?.group?.removed).toBe(true);
+  });
+
+  it('refreshGroup asks again while the server is behind the epoch of a commit this device already processed', async () => {
+    const { engine, groupsApi, messageStore, getServerGroup, onGroupChanged } = setup();
+    const created = await engine.createGroup({
+      title: 'Team',
+      members: [{ accountId: 'acc-bob', deviceIds: ['dev-bob'] }],
+    });
+    const before = getServerGroup()!;
+    const after = {
+      ...before,
+      epoch: before.epoch + 1,
+      members: before.members.filter((m) => m.accountId !== 'acc-bob'),
+    };
+    // Bob's leave Commit reached this device before the server recorded that he left.
+    await messageStore.upsertConversation({ ...created, group: { ...created.group!, epoch: after.epoch } });
+    groupsApi.getGroup = vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(before).mockResolvedValue(after);
+    onGroupChanged.mockClear();
+
+    const refreshed = await engine.refreshGroup(created.conversationId);
+
+    expect(refreshed?.group?.members.map((m) => m.accountId)).not.toContain('acc-bob');
+    expect(refreshed?.group?.epoch).toBe(after.epoch);
+    expect(groupsApi.getGroup).toHaveBeenCalledTimes(3);
+    expect(onGroupChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshGroup stops asking after a few tries and keeps what arrived in the store meanwhile', async () => {
+    const { engine, groupsApi, messageStore, getServerGroup, sleep } = setup();
+    const created = await engine.createGroup({
+      title: 'Team',
+      members: [{ accountId: 'acc-bob', deviceIds: ['dev-bob'] }],
+    });
+    const ahead = { ...created, group: { ...created.group!, epoch: getServerGroup()!.epoch + 1 } };
+    await messageStore.upsertConversation(ahead);
+    sleep.mockImplementationOnce(async () => {
+      await messageStore.upsertConversation({ ...ahead, unreadCount: 7 });
+      return undefined;
+    });
+    groupsApi.getGroup = vi.fn(async () => getServerGroup()!);
+
+    const refreshed = await engine.refreshGroup(created.conversationId);
+
+    expect(groupsApi.getGroup).toHaveBeenCalledTimes(5);
+    expect(refreshed?.unreadCount).toBe(7);
   });
 
   it('leaveGroup uses local MLS crypto.groupEpoch as expectedEpoch rather than stale server details.epoch', async () => {
