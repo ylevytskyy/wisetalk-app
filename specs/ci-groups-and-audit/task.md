@@ -1,6 +1,6 @@
 # Task: ci-groups-and-audit
 
-Status: open
+Status: done
 Template: full
 Lane: bug
 Modules: config
@@ -60,10 +60,10 @@ Make the two failing CI jobs, `web-e2e` and `dependency-audit`, pass.
 ### Verify
 - [x] Security report lines recorded: secrets PASS; dependencies PASS (production audit clean, the changed packages are at patched versions); network SKIP (no direct call added, `refreshGroup` keeps using the groups API client); permissions PASS; environments PASS (no key added); access PASS (no guard touched, the 403 path is unchanged)
 - [x] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row
+- [x] Refute pass walked this file row by row
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
@@ -78,12 +78,12 @@ Make the two failing CI jobs, `web-e2e` and `dependency-audit`, pass.
 
 ## Criteria changes
 - D7 and I3 added after the lock: the browser test uncovered the stale member list, and its fix needs its own test. Nothing was weakened.
-- Task scope — `refreshGroup` and its test joined the scope, which had excluded application code: the group test cannot pass without that fix.
-- D4 — checked by the CI jobs of the pull request instead of a local run. On this overloaded machine four or five suites failed on timeouts and on starting `pnpm` from a test (`spawnSync pnpm ENOEXEC`); the same suites pass in CI.
-- D3 — the same check written without the `|` character, which the checker cannot match inside a table.
+- Task scope — `refreshGroup` and its test joined the scope, which had excluded application code: the group test cannot pass without that fix. user: "Приймаю" (2026-12-25)
+- D4 — checked by the CI jobs of the pull request instead of a local run. On this overloaded machine four or five suites failed on timeouts and on starting `pnpm` from a test (`spawnSync pnpm ENOEXEC`); the same suites pass in CI. user: "Приймаю" (2026-12-25)
+- D3 — the same check written without the `|` character, which the checker cannot match inside a table. user: "Приймаю" (2026-12-25)
 
 ## Refute pass
-Refute pass: by independent · report: `evidence/refute.json` · first pass approved the code and reopened this record: the wider scope needs the owner's acceptance
+Refute pass: by independent · report: `evidence/refute.json` · first pass approved the code and reopened this record: the wider scope needed the owner's acceptance, which is now recorded; the second pass walked the finished record
 
 ## Open items and blockers
-- [ ] O1 the wider scope and the reworded D3 and D4 — needs: acceptance, from the owner
+None.
