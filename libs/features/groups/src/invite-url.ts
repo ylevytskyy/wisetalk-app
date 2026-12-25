@@ -1,6 +1,6 @@
 import { GROUP_META_KEY_LEN } from '@wisetalk/client-crypto';
 
-export const DEFAULT_INVITE_BASE_URL = 'https://wisetalk.app';
+export const DEFAULT_INVITE_BASE_URL = 'https://wisetalk.wiseland.dev';
 
 export interface ParsedInviteUrl {
   token: string;
@@ -64,7 +64,7 @@ export function parseInviteUrl(raw: string): ParsedInviteUrl | null {
       hash = url.hash;
     } else {
       const url = new URL(trimmed);
-      // Support both `https://wisetalk.app/g/<token>#...` and `wisetalk://g/<token>#...`
+      // Support both `https://wisetalk.wiseland.dev/g/<token>#...` and `wisetalk://g/<token>#...`
       pathAndToken = url.host === 'g' ? `/g${url.pathname}` : url.pathname;
       hash = url.hash;
     }

@@ -116,7 +116,7 @@ export function createFakeGroupsEngine(overrides: Partial<GroupsEngineLike> = {}
       return {
         inviteId: 'inv-1',
         token: 'tok-123',
-        inviteUrl: 'https://wisetalk.app/g/tok-123#ERERERERERERERERERERERERERERERERERERERERERE',
+        inviteUrl: 'https://wisetalk.wiseland.dev/g/tok-123#ERERERERERERERERERERERERERERERERERERERERERE',
         expiresAtMs: 0,
         maxUses: 0,
       };

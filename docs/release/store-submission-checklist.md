@@ -21,7 +21,7 @@ Build & submission config: `apps/mobile/app.json`, `apps/mobile/eas.json`.
   - Minimal metadata retention, zero ad tracking
 - **Category:** Social Networking (iOS) / Communication (Google Play)
 - **Age Rating:** 12+ (iOS) / Teen (Google Play — user-generated communications)
-- **Support URL / Privacy Policy URL:** Must be live HTTPS pages before submission (hosted on `wisetalk.app`).
+- **Support URL / Privacy Policy URL:** Must be live HTTPS pages before submission (hosted on `wisetalk.wiseland.dev`).
 
 ### Ukrainian (`uk`)
 - **Назва застосунку:** WiseTalk

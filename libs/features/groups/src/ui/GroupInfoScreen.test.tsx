@@ -65,7 +65,7 @@ describe('GroupInfoScreen', () => {
 
     // Create, copy, and revoke invite link
     fireEvent.press(screen.getByTestId('group-info-invite-create'));
-    expect(await screen.findByTestId('group-info-invite-url')).toHaveTextContent(/^https:\/\/wisetalk\.app\/g\/tok-123#/);
+    expect(await screen.findByTestId('group-info-invite-url')).toHaveTextContent(/^https:\/\/wisetalk\.wiseland\.dev\/g\/tok-123#/);
     fireEvent.press(screen.getByTestId('group-info-invite-copy'));
     await waitFor(() => expect(onCopyInviteUrl).toHaveBeenCalledTimes(1));
     fireEvent.press(screen.getByTestId('group-info-invite-revoke'));

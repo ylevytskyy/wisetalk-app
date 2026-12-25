@@ -5,7 +5,7 @@ import { createFakeGroupsEngine } from '../test-support/fake-groups-engine';
 import { renderWithGroups } from '../test-support/render';
 import { JoinInviteScreen } from './JoinInviteScreen';
 
-const VALID_URL = 'https://wisetalk.app/g/tok-123#ERERERERERERERERERERERERERERERERERERERERERE';
+const VALID_URL = 'https://wisetalk.wiseland.dev/g/tok-123#ERERERERERERERERERERERERERERERERERERERERERE';
 
 describe('JoinInviteScreen', () => {
   it('displays decrypted E2EE group preview and joins on tap', async () => {
@@ -50,7 +50,7 @@ describe('JoinInviteScreen', () => {
     const engine = createFakeGroupsEngine();
 
     await renderWithGroups(
-      <JoinInviteScreen inviteUrl="https://wisetalk.app/g/tok-123" onJoined={jest.fn()} />,
+      <JoinInviteScreen inviteUrl="https://wisetalk.wiseland.dev/g/tok-123" onJoined={jest.fn()} />,
       engine,
       'en',
     );

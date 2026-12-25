@@ -31,7 +31,7 @@ An end-to-end vertical slice for encrypted Group Conversations across iOS, Andro
    - *When* Alice removes Charlie and then sends a new message `"Secret after removal"` and updates the Group title to `"After Removal"`,
    - *Then* Bob decrypts both the new message and the updated title, Charlie's client detects self-removal (shows a read-only "You were removed" banner and disables the composer), `svc-messaging` delivers zero subsequent Envelopes to Charlie's Device, and even if Charlie is fed the raw post-removal MLS ciphertext or re-encrypted metadata blob directly in a crypto test, decryption fails.
 3. **Join via revocable Group Invite Link (MLS External Commit).**
-   - *Given* Alice (Admin) creates an invite link (`https://wisetalk.app/g/<token>#<metaKey>`) and goes offline,
+   - *Given* Alice (Admin) creates an invite link (`https://wisetalk.wiseland.dev/g/<token>#<metaKey>`) and goes offline,
    - *When* Dave opens the link, previews the decrypted Group title locally before tapping Join, and submits an External Commit,
    - *Then* Dave joins the Group as `MEMBER`, receives subsequent messages from Alice and Bob once they process Dave's External Commit, and if Alice later revokes the invite link, Eve attempting to redeem the revoked link receives `410 INVITE_REVOKED` (or `404`).
 4. **Admin role management, bypass prevention & last-Admin leave.**
