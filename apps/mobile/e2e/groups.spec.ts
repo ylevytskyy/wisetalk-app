@@ -31,6 +31,10 @@ const PHONE_CHARLIE = '+380507711003';
 const PHONE_DAVE = '+380507711004';
 const PHONE_EVE = '+380507711005';
 
+const PHONE_ADDING = '+380507711006';
+const PHONE_FIRST_MEMBER = '+380507711007';
+const PHONE_ADDED = '+380507711008';
+
 const PROFILE_NAME_ALICE = 'Alice E2E 7009';
 
 const GROUP_TITLE_INITIAL = 'Weekend Trip';
@@ -707,5 +711,62 @@ test('M7 E2EE Groups: 3-user creation + text/media + reload, removal + post-remo
       dave.context.close(),
       eve?.context.close(),
     ]);
+  }
+});
+
+test('a person added to an existing group sees the group, not a direct chat, even when the server records the member after delivering the Welcome', async ({
+  browser,
+  request,
+}) => {
+  const alice = await signUpUser(browser, request, PHONE_ADDING);
+  const bob = await signUpUser(browser, request, PHONE_FIRST_MEMBER);
+  const charlie = await signUpUser(browser, request, PHONE_ADDED);
+  const pool = db();
+
+  try {
+    await discoverAndStartDm(alice, PHONE_FIRST_MEMBER, bob.accountId);
+    await discoverAndStartDm(alice, PHONE_ADDED, charlie.accountId);
+
+    await alice.page.getByTestId('new-group-button').click();
+    await alice.page.getByTestId('create-group-title-input').fill('Late Record');
+    await alice.page.getByTestId(`create-group-contact-${bob.accountId}`).click();
+    await alice.page.getByTestId('create-group-submit').click();
+    const aliceChat = alice.page.getByTestId('chat-screen');
+    await expect(aliceChat.getByTestId('chat-group-member-count')).toContainText('2 members', { timeout: 20_000 });
+    const groupId = decodeURIComponent(alice.page.url().match(/\/chat\/([^/?#]+)/)![1]!);
+
+    // svc-groups records the new member after svc-messaging has delivered the Welcome. Stretch that gap, so
+    // Charlie's client always asks for the group before the record exists.
+    await pool.query(`
+      create function groups.e2e_delay_member() returns trigger language plpgsql as
+        $$ begin perform pg_sleep(0.6); return new; end $$;
+      create trigger e2e_delay_member before insert on groups.members
+        for each row execute function groups.e2e_delay_member();`);
+
+    await aliceChat.getByTestId('chat-group-header').click();
+    await alice.page.getByTestId('group-info-add-member-toggle').click();
+    await alice.page.getByTestId(`group-info-add-candidate-${charlie.accountId}`).click();
+    await alice.page.getByTestId('group-info-add-member-submit').click();
+    await expect(alice.page.getByTestId('group-info-member-count')).toContainText('3 members', { timeout: 20_000 });
+
+    const groupItem = charlie.page.getByTestId(`conversation-item-${groupId}`);
+    await expect(groupItem).toContainText('Late Record', { timeout: 25_000 });
+    await groupItem.click();
+    const charlieChat = charlie.page.getByTestId('chat-screen');
+    await expect(charlieChat.getByTestId('chat-group-member-count')).toContainText('3 members', { timeout: 15_000 });
+
+    await sendTextMessage(charlie.page, 'Hello from the added member');
+    await alice.page.getByTestId('group-info-back').click();
+    await expect(aliceChat.getByTestId('chat-messages').getByText('Hello from the added member')).toBeVisible({
+      timeout: 25_000,
+    });
+
+    expect(alice.problems).toEqual([]);
+    expect(bob.problems).toEqual([]);
+    expect(charlie.problems).toEqual([]);
+  } finally {
+    await pool.query('drop function if exists groups.e2e_delay_member() cascade').catch(() => undefined);
+    await pool.end();
+    await Promise.allSettled([alice.context.close(), bob.context.close(), charlie.context.close()]);
   }
 });
