@@ -31,6 +31,8 @@ const PHONE_CHARLIE = '+380507711003';
 const PHONE_DAVE = '+380507711004';
 const PHONE_EVE = '+380507711005';
 
+const PROFILE_NAME_ALICE = 'Alice E2E 7009';
+
 const GROUP_TITLE_INITIAL = 'Weekend Trip';
 const GROUP_DESC_INITIAL = 'GROUPS_E2E_DESC_SECRET_7001';
 const GROUP_TITLE_RENAMED = 'After Removal';
@@ -167,6 +169,15 @@ async function discoverAndStartDm(actor: SignedUpUser, peerPhone: string, peerAc
   await expect(actor.page.getByTestId('conversations-screen')).toBeVisible({ timeout: 15_000 });
 }
 
+async function setProfileName(user: SignedUpUser, name: string): Promise<void> {
+  await user.page.getByTestId('nav-settings').click();
+  await user.page.getByTestId('profile-name-input').fill(name);
+  await user.page.getByTestId('profile-name-save').click();
+  await expect(user.page.getByTestId('profile-name-saved')).toBeVisible({ timeout: 15_000 });
+  await user.page.getByTestId('settings-back').click();
+  await expect(user.page.getByTestId('conversations-screen')).toBeVisible({ timeout: 15_000 });
+}
+
 async function sendTextMessage(page: Page, text: string): Promise<void> {
   const composer = page.getByTestId('chat-composer');
   await expect(composer).toBeVisible({ timeout: 15_000 });
@@ -243,6 +254,7 @@ test('M7 E2EE Groups: 3-user creation + text/media + reload, removal + post-remo
     // =========================================================================
     // SCENARIO A: 3-user Group creation ("Weekend Trip") + E2EE text & M5 image + reload
     // =========================================================================
+    await setProfileName(alice, PROFILE_NAME_ALICE);
     // Alice discovers Bob and Charlie via Contacts so they appear as selectable group members.
     await discoverAndStartDm(alice, PHONE_BOB, bob.accountId);
     await discoverAndStartDm(alice, PHONE_CHARLIE, charlie.accountId);
@@ -287,7 +299,7 @@ test('M7 E2EE Groups: 3-user creation + text/media + reload, removal + post-remo
     await expect(bobChat.getByTestId('chat-group-member-count')).toContainText('3 members');
     await expect(bobChat.getByTestId('chat-messages').getByText(MSG_ALICE_1)).toBeVisible({ timeout: 20_000 });
     // Per-sender attribution on incoming group message.
-    await expect(bobChat.locator('[data-testid^="message-sender-"]').first()).toContainText(alice.accountId);
+    await expect(bobChat.locator('[data-testid^="message-sender-"]').first()).toHaveText(PROFILE_NAME_ALICE);
 
     const charlieGroupItem = charlie.page.getByTestId(`conversation-item-${groupId}`);
     await expect(charlieGroupItem).toBeVisible({ timeout: 25_000 });
@@ -298,7 +310,7 @@ test('M7 E2EE Groups: 3-user creation + text/media + reload, removal + post-remo
     await expect(charlieChat).toBeVisible({ timeout: 15_000 });
     await expect(charlieChat.getByTestId('chat-peer-name')).toHaveText(GROUP_TITLE_INITIAL, { timeout: 15_000 });
     await expect(charlieChat.getByTestId('chat-messages').getByText(MSG_ALICE_1)).toBeVisible({ timeout: 20_000 });
-    await expect(charlieChat.locator('[data-testid^="message-sender-"]').first()).toContainText(alice.accountId);
+    await expect(charlieChat.locator('[data-testid^="message-sender-"]').first()).toHaveText(PROFILE_NAME_ALICE);
 
     // Bidirectional text from Bob and Charlie.
     await sendTextMessage(bob.page, MSG_BOB_1);
@@ -593,6 +605,7 @@ test('M7 E2EE Groups: 3-user creation + text/media + reload, removal + post-remo
     // SCENARIO E: Zero-plaintext sweep across Postgres (groups.*, messaging.*), IndexedDB, and all 10 service logs
     // =========================================================================
     const forbiddenPlaintext = [
+      PROFILE_NAME_ALICE,
       GROUP_TITLE_INITIAL,
       GROUP_DESC_INITIAL,
       GROUP_TITLE_RENAMED,
