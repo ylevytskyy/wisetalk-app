@@ -1,6 +1,6 @@
 # Task: added-member-group-race
 
-Status: open
+Status: done
 Template: full
 Lane: bug
 Modules: mobile
@@ -25,7 +25,7 @@ Find out whether a person added to an existing group can see it as a direct chat
 | R2 | Nothing else changes | Given the existing group, chat and app tests, when they run, then they pass | D1, D2, D3, D4 |
 
 ## Root cause
-`svc-groups` delivers the Welcome first and records the new member afterwards. The added person's client asks for the group as soon as the Welcome arrives, gets 403 NOT_A_MEMBER, takes that for "not a group" and merges the group into its direct chat with the person who added them; that chat then turns into an untitled group with 0 members. Seen three times in the browser on the unfixed code: twice with the member record delayed by 0.6 s (the first run is `evidence/red-e2e.log`) and once with no delay at all, where the trace shows the 403 while the server was still answering the add request.
+`svc-groups` delivers the Welcome first and records the new member afterwards. The added person's client asks for the group as soon as the Welcome arrives, gets 403 NOT_A_MEMBER, takes that for "not a group" and merges the group into its direct chat with the person who added them; that chat then turns into an untitled group with 0 members. Seen three times in the browser on the unfixed code: twice with the member record delayed by 0.6 s (only the first run was saved, `evidence/red-e2e.log`) and once with no delay at all, where the trace, not saved here, showed the 403 while the server was still answering the add request. The checks that the direct chat stays separate and that the added person reads a new message were added after the fix.
 
 The client now reads NOT_A_MEMBER as "the group exists, the record is late" (a direct chat gets 404 GROUP_NOT_FOUND). It asks again for up to 1.5 s and files the Welcome as a group either way.
 
@@ -36,7 +36,7 @@ Known limits, from the review: a group whose members never loaded is no longer m
 |---|---|---|---|---|---|
 | I1 | `refreshGroup` marks a known group removed on 403 NOT_A_MEMBER (state) | `libs/features/groups/src/engine.ts:875` | same function, after the retries | preserved | D2, E2 |
 | I2 | `refreshGroup` asks again while the server is behind a processed Commit (state) | `libs/features/groups/src/engine.ts:866` | same function | preserved | D2, E2 |
-| I3 | A Welcome of a direct chat is filed as a direct chat: the group endpoint answers 404 (state) | `apps/mobile/src/app/(app)/_layout.tsx:158` | `GroupsEngine.isGroupConversation` | preserved | D1, E1 |
+| I3 | A Welcome of a direct chat is filed as a direct chat: the group endpoint answers 404 (state) | `apps/mobile/src/app/(app)/_layout.tsx:158` | `GroupsEngine.isGroupConversation` | preserved | D1, D2, E1, E2 |
 
 ## Done criteria
 | # | Check (what is observed) | Command or observation | Bar | Evidence |
@@ -61,23 +61,24 @@ Known limits, from the review: a group whose members never loaded is no longer m
 ### Verify
 - [x] Security report lines recorded: secrets PASS; dependencies SKIP (no manifest changed); network PASS (manual: only the existing groups API client is used); permissions PASS; environments PASS (no key added); access PASS (no server guard touched, the server still refuses non-members)
 - [x] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row
+- [x] Refute pass walked this file row by row
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
-| E1 | `pnpm nx run mobile:groups-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d1.log` | 276efcb |
-| E2 | `pnpm nx run features-groups:test --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | 276efcb |
-| E3 | `pnpm nx run features-chat:test --skip-nx-cache && pnpm nx run mobile:test --skip-nx-cache && pnpm nx run-many -t lint -p features-groups mobile --skip-nx-cache` | EXEC | VERIFIED | `evidence/d3.log` | 276efcb |
+| E1 | `pnpm nx run mobile:groups-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d1.log` | 84832c2 |
+| E2 | `pnpm nx run features-groups:test --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | 84832c2 |
+| E3 | `pnpm nx run features-chat:test --skip-nx-cache && pnpm nx run mobile:test --skip-nx-cache && pnpm nx run-many -t lint -p features-groups mobile --skip-nx-cache` | EXEC | VERIFIED | `evidence/d3.log` | 84832c2 |
+| E4 | `gh pr checks fix/added-member-group-race -R ylevytskyy/wisetalk-app` | EXEC | VERIFIED | `evidence/d4.log` | PR 2 at 84832c2 |
 
 ## Criteria changes
 None.
 
 ## Refute pass
-Refute pass: by independent · report: `evidence/refute.json` · pending
+Refute pass: by independent · report: `evidence/refute.json` · approved the code with no blocking finding; the second pass walked this record
 
 ## Open items and blockers
-- [ ] O1 CI has not finished — needs: the pull request checks
+None.
