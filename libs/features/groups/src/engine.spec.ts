@@ -596,6 +596,44 @@ describe('GroupsEngine', () => {
     expect(onGroupChanged).toHaveBeenCalledTimes(1);
   });
 
+  it('refreshGroup asks again when the server has not recorded this account as a member yet', async () => {
+    const { engine, groupsApi, messageStore, getServerGroup } = setup();
+    const created = await engine.createGroup({
+      title: 'Team',
+      members: [{ accountId: 'acc-bob', deviceIds: ['dev-bob'] }],
+    });
+    // The Welcome of a new member arrives before the server records the membership, on a device that has no such group.
+    await messageStore.clearAll();
+    groupsApi.getGroup = vi
+      .fn()
+      .mockRejectedValueOnce(new GroupsApiError('NOT_A_MEMBER', 403))
+      .mockRejectedValueOnce(new GroupsApiError('NOT_A_MEMBER', 403))
+      .mockResolvedValue(getServerGroup()!);
+
+    const refreshed = await engine.refreshGroup(created.conversationId);
+
+    expect(refreshed?.kind).toBe('group');
+    expect(groupsApi.getGroup).toHaveBeenCalledTimes(3);
+  });
+
+  it('isGroupConversation tells a group that still refuses this account from a direct chat, and does not mark it removed', async () => {
+    const { engine, groupsApi, messageStore } = setup();
+    const created = await engine.createGroup({
+      title: 'Team',
+      members: [{ accountId: 'acc-bob', deviceIds: ['dev-bob'] }],
+    });
+    // What the chat engine stores for a group whose details have not been loaded yet.
+    await messageStore.upsertConversation({ ...created, group: { ...created.group!, title: '', members: [] } });
+    groupsApi.getGroup = vi.fn().mockRejectedValue(new GroupsApiError('NOT_A_MEMBER', 403));
+
+    expect(await engine.isGroupConversation(created.conversationId)).toBe(true);
+    expect((await messageStore.getConversation(created.conversationId))?.group?.removed).toBe(false);
+
+    groupsApi.getGroup = vi.fn().mockRejectedValue(new GroupsApiError('GROUP_NOT_FOUND', 404));
+    expect(await engine.isGroupConversation('direct-chat')).toBe(false);
+    expect(groupsApi.getGroup).toHaveBeenCalledTimes(1);
+  });
+
   it('refreshGroup stops asking after a few tries and keeps what arrived in the store meanwhile', async () => {
     const { engine, groupsApi, messageStore, getServerGroup, sleep } = setup();
     const created = await engine.createGroup({
