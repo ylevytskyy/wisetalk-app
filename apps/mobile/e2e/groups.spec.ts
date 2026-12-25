@@ -751,6 +751,8 @@ test('a person added to an existing group sees the group, not a direct chat, eve
 
     const groupItem = charlie.page.getByTestId(`conversation-item-${groupId}`);
     await expect(groupItem).toContainText('Late Record', { timeout: 25_000 });
+    // The direct chat with Alice stays a separate conversation.
+    await expect(charlie.page.getByTestId('conversations-list').getByRole('button')).toHaveCount(2);
     await groupItem.click();
     const charlieChat = charlie.page.getByTestId('chat-screen');
     await expect(charlieChat.getByTestId('chat-group-member-count')).toContainText('3 members', { timeout: 15_000 });
@@ -758,6 +760,10 @@ test('a person added to an existing group sees the group, not a direct chat, eve
     await sendTextMessage(charlie.page, 'Hello from the added member');
     await alice.page.getByTestId('group-info-back').click();
     await expect(aliceChat.getByTestId('chat-messages').getByText('Hello from the added member')).toBeVisible({
+      timeout: 25_000,
+    });
+    await sendTextMessage(alice.page, 'Welcome to the group');
+    await expect(charlieChat.getByTestId('chat-messages').getByText('Welcome to the group')).toBeVisible({
       timeout: 25_000,
     });
 
