@@ -634,6 +634,17 @@ describe('GroupsEngine', () => {
     expect(groupsApi.getGroup).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['the network is down', new GroupsApiError('NETWORK', 0)],
+    ['the server fails', new GroupsApiError('UNKNOWN', 500)],
+    ['the session expired', new GroupsApiError('UNAUTHENTICATED', 401)],
+    ['the request throws', new Error('boom')],
+  ])('isGroupConversation does not call it a direct chat when %s', async (_name, err) => {
+    const { engine, groupsApi } = setup();
+    groupsApi.getGroup = vi.fn().mockRejectedValue(err);
+    expect(await engine.isGroupConversation('some-conversation')).toBeUndefined();
+  });
+
   it('refreshGroup stops asking after a few tries and keeps what arrived in the store meanwhile', async () => {
     const { engine, groupsApi, messageStore, getServerGroup, sleep } = setup();
     const created = await engine.createGroup({
