@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from 'node:crypto';
+import net from 'node:net';
 import type { INestApplication } from '@nestjs/common';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import {
   MessagingServiceService,
@@ -12,7 +13,9 @@ import { createAccessTokenSigner, createValkey, type Valkey } from '@wisetalk/se
 import { startValkey, type TestValkey } from '@wisetalk/server-testing';
 import { createRealtime } from './realtime.app';
 import { WS_CLOSE_UNAUTHORIZED } from './ws/auth';
-import { floorLastSeenBucket, LAST_SEEN_TTL_SECONDS, lastSeenKey } from './presence/presence.service';
+import { WS_CLOSE_UNAVAILABLE } from './ws/gateway';
+import { startCuttableProxy, type CuttableProxy } from './test-support/cuttable-proxy';
+import { floorLastSeenBucket, LAST_SEEN_TTL_SECONDS, lastSeenKey, PresenceService } from './presence/presence.service';
 
 const ALICE = '5b0f6c0e-0000-4000-8000-000000000001';
 const ALICE_DEV = '5b0f6c0e-0000-4000-8000-000000000011';
@@ -144,7 +147,7 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
     await pubValkey.flushall();
   });
 
-  async function startStack(options: { authTimeoutMs?: number } = {}): Promise<void> {
+  async function startStack(options: { authTimeoutMs?: number; valkeyUrl?: string } = {}): Promise<void> {
     ackCalls = [];
     nowMs = 1_700_000_123_456;
     peerMap = {
@@ -167,7 +170,7 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
 
     app = await createRealtime(
       {
-        valkeyUrl: valkeyContainer.url,
+        valkeyUrl: options.valkeyUrl ?? valkeyContainer.url,
         messagingGrpcAddress: `127.0.0.1:${grpcPort}`,
         sessionPublicKeys: { 'sess-1': SESSION_PUBLIC },
         authTimeoutMs: options.authTimeoutMs ?? 500,
@@ -499,5 +502,279 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
       pad: 'x'.repeat(1024 * 1024 + 1024),
     });
     expect((await alice.closed).code).toBe(1009);
+  });
+
+  /** Sends an upgrade request with an arbitrary target line, which no WebSocket client would send, and returns the answer. */
+  async function rawUpgrade(target: string, headers: string[] = []): Promise<string> {
+    const { port } = new URL(httpUrl);
+    return await new Promise((resolve, reject) => {
+      const socket = net.connect(Number(port), '127.0.0.1');
+      let answer = '';
+      socket.setTimeout(3_000, () => socket.destroy(new Error('no answer')));
+      socket.on('data', (chunk) => {
+        answer += chunk.toString();
+        if (answer.includes('\r\n\r\n')) socket.destroy();
+      });
+      socket.on('error', reject);
+      socket.on('close', () => resolve(answer.split('\r\n')[0]!));
+      socket.write(
+        [
+          `GET ${target} HTTP/1.1`,
+          'Host: localhost',
+          'Connection: Upgrade',
+          'Upgrade: websocket',
+          'Sec-WebSocket-Version: 13',
+          `Sec-WebSocket-Key: ${Buffer.from('the sample nonce').toString('base64')}`,
+          ...headers,
+          '\r\n',
+        ].join('\r\n'),
+      );
+    });
+  }
+
+  it.each(['//', 'http://', '//[', 'http://a:b/v1/ws'])('refuses an upgrade request for the unreadable address %s and keeps running', async (target) => {
+    await startStack();
+    const { token } = signer({ accountId: ALICE, deviceId: ALICE_DEV }, nowMs);
+    const alice = track(new TestWsClient(wsUrl, { authorization: `Bearer ${token}` }));
+    expect((await alice.nextFrame()).type).toBe('auth.ok');
+
+    expect(await rawUpgrade(target)).toBe('HTTP/1.1 400 Bad Request');
+
+    alice.send({ type: 'no.such.frame' });
+    expect(await alice.nextFrame()).toEqual({ type: 'error', code: 'UNKNOWN_FRAME_TYPE' });
+    expect(await rawUpgrade('/other')).toBe('HTTP/1.1 404 Not Found');
+    expect(await rawUpgrade('/v1/ws?x=1')).toBe('HTTP/1.1 101 Switching Protocols');
+  });
+
+  it('shuts down with connected clients, one of them silent, and marks them offline first', async () => {
+    await startStack();
+    const alice = track(new TestWsClient(wsUrl, { authorization: `Bearer ${signer({ accountId: ALICE, deviceId: ALICE_DEV }, nowMs).token}` }));
+    expect((await alice.nextFrame()).type).toBe('auth.ok');
+    const silent = track(new TestWsClient(wsUrl, { authorization: `Bearer ${signer({ accountId: BOB, deviceId: BOB_DEV }, nowMs).token}` }));
+    expect((await silent.nextFrame()).type).toBe('auth.ok');
+    silent.ws.pause();
+
+    const stopping = app!.close();
+    app = undefined;
+    const tooLong = new Promise((resolve) => setTimeout(() => resolve('still running after 8 s'), 8_000));
+    const outcome = await Promise.race([stopping.then(() => 'stopped'), tooLong]);
+    silent.ws.terminate();
+    expect(outcome).toBe('stopped');
+
+    expect(await alice.closed).toEqual({ code: 1001, reason: 'SHUTDOWN' });
+    for (const accountId of [ALICE, BOB]) {
+      expect(await pubValkey.scard(`presence:online:${accountId}`)).toBe(0);
+      expect(await pubValkey.get(lastSeenKey(accountId))).not.toBeNull();
+    }
+  });
+
+  it('shuts down while an HTTP request is only half sent', async () => {
+    await startStack();
+    const { port } = new URL(httpUrl);
+    const socket = net.connect(Number(port), '127.0.0.1');
+    socket.on('error', () => undefined);
+    await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
+    socket.write('GET /health HTTP/1.1\r\nHost: localhost\r\n');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const stopping = app!.close();
+    app = undefined;
+    const tooLong = new Promise((resolve) => setTimeout(() => resolve('still running after 5 s'), 5_000));
+    const outcome = await Promise.race([stopping.then(() => 'stopped'), tooLong]);
+    socket.destroy();
+    expect(outcome).toBe('stopped');
+  });
+
+  it('waits on shutdown for a client that left just before to be marked offline', async () => {
+    await startStack();
+    const alice = track(new TestWsClient(wsUrl, { authorization: `Bearer ${signer({ accountId: ALICE, deviceId: ALICE_DEV }, nowMs).token}` }));
+    expect((await alice.nextFrame()).type).toBe('auth.ok');
+    const presence = app!.get(PresenceService);
+    const markOffline = presence.onDisconnect.bind(presence);
+    let begun = false;
+    presence.onDisconnect = async (...args) => {
+      begun = true;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await markOffline(...args);
+    };
+
+    await alice.close();
+    while (!begun) await new Promise((resolve) => setTimeout(resolve, 5));
+    await app!.close();
+    app = undefined;
+
+    expect(await pubValkey.scard(`presence:online:${ALICE}`)).toBe(0);
+    expect(await pubValkey.get(lastSeenKey(ALICE))).not.toBeNull();
+  });
+
+  describe('while Valkey is away', () => {
+    let proxy: CuttableProxy;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+
+    beforeEach(async () => {
+      unhandled.length = 0;
+      process.on('unhandledRejection', onUnhandled);
+      const url = new URL(valkeyContainer.url);
+      proxy = await startCuttableProxy({ host: url.hostname, port: Number(url.port) });
+      url.hostname = '127.0.0.1';
+      url.port = String(proxy.port);
+      await startStack({ valkeyUrl: url.toString(), authTimeoutMs: 5_000 });
+    });
+
+    afterEach(async () => {
+      await proxy.restore();
+      await Promise.all(openClients.splice(0).map((c) => c.close().catch(() => undefined)));
+      await app?.close();
+      app = undefined;
+      await proxy.close();
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const tokenFor = (accountId: string, deviceId: string) => signer({ accountId, deviceId }, nowMs).token;
+
+    async function connected(accountId: string, deviceId: string): Promise<TestWsClient> {
+      const client = track(new TestWsClient(wsUrl, { authorization: `Bearer ${tokenFor(accountId, deviceId)}` }));
+      expect((await client.nextFrame()).type).toBe('auth.ok');
+      return client;
+    }
+
+    async function expectStillOpen(client: TestWsClient): Promise<void> {
+      client.send({ type: 'no.such.frame' });
+      expect(await client.nextFrame()).toEqual({ type: 'error', code: 'UNKNOWN_FRAME_TYPE' });
+    }
+
+    /** Publishes until the frame arrives: the service needs a moment to reconnect and subscribe again. */
+    async function expectDelivery(client: TestWsClient, deviceId: string): Promise<void> {
+      const frame = client.nextFrame(15_000);
+      const timer = setInterval(() => {
+        void pubValkey.publish(`mailbox:${deviceId}`, JSON.stringify({ envelopeId: 'env-after' }));
+      }, 100);
+      try {
+        expect(await frame).toEqual({ type: 'envelope.deliver', envelopeId: 'env-after' });
+      } finally {
+        clearInterval(timer);
+      }
+    }
+
+    const requests: Array<[string, () => Promise<TestWsClient>]> = [
+      [
+        'connecting with a token in the header',
+        async () => {
+          proxy.cut();
+          return track(new TestWsClient(wsUrl, { authorization: `Bearer ${tokenFor(ALICE, ALICE_DEV)}` }));
+        },
+      ],
+      [
+        'signing in with an auth frame',
+        async () => {
+          const client = track(new TestWsClient(wsUrl));
+          await client.open();
+          proxy.cut();
+          client.send({ type: 'auth', token: tokenFor(ALICE, ALICE_DEV) });
+          return client;
+        },
+      ],
+      [
+        'renewing the token',
+        async () => {
+          const client = await connected(ALICE, ALICE_DEV);
+          proxy.cut();
+          client.send({ type: 'auth.refresh', token: tokenFor(ALICE, ALICE_DEV) });
+          return client;
+        },
+      ],
+      [
+        'subscribing to presence',
+        async () => {
+          const client = await connected(ALICE, ALICE_DEV);
+          proxy.cut();
+          client.send({ type: 'presence.subscribe', accountIds: [BOB] });
+          return client;
+        },
+      ],
+    ];
+
+    it.each(requests)('%s closes only that connection, and delivery works again afterwards', async (_name, request) => {
+      const bob = await connected(BOB, BOB_DEV);
+
+      const alice = await request();
+      const stillOpen = new Promise((resolve) => setTimeout(() => resolve('still open after 5 s'), 5_000));
+      expect(await Promise.race([alice.closed, stillOpen])).toEqual({ code: WS_CLOSE_UNAVAILABLE, reason: 'UNAVAILABLE' });
+      await expectStillOpen(bob);
+      expect(unhandled).toEqual([]);
+
+      await proxy.restore();
+      await expectDelivery(bob, BOB_DEV);
+      await expect
+        .poll(async () => (await fetch(`${httpUrl}/ready`)).status, { timeout: 15_000 })
+        .toBe(200);
+      const again = await connected(ALICE, ALICE_DEV);
+      await expectDelivery(again, ALICE_DEV);
+      expect(unhandled).toEqual([]);
+    });
+
+    it('signing in while the outage goes on ends with the same close, not with a request for a new token', async () => {
+      await app?.close();
+      const url = new URL(valkeyContainer.url);
+      url.hostname = '127.0.0.1';
+      url.port = String(proxy.port);
+      await grpcHost?.stop();
+      await startStack({ valkeyUrl: url.toString(), authTimeoutMs: 100 });
+      const client = track(new TestWsClient(wsUrl));
+      await client.open();
+      proxy.cut();
+      client.send({ type: 'auth', token: tokenFor(ALICE, ALICE_DEV) });
+      expect(await client.closed).toEqual({ code: WS_CLOSE_UNAVAILABLE, reason: 'UNAVAILABLE' });
+    });
+
+    it('subscribes again when Valkey drops a second time in the middle of resubscribing', async () => {
+      const bob = await connected(BOB, BOB_DEV);
+      proxy.cut();
+      const secondDrop = proxy.cutWhenSent('mailbox:');
+      await proxy.restore();
+      await secondDrop;
+      await new Promise((r) => setTimeout(r, 1_500));
+      expect(unhandled).toEqual([]);
+
+      await proxy.restore();
+      await expectDelivery(bob, BOB_DEV);
+      await expectStillOpen(bob);
+      expect(unhandled).toEqual([]);
+    });
+
+    it('typing during the outage is dropped without closing the connection', async () => {
+      const alice = await connected(ALICE, ALICE_DEV);
+      proxy.cut();
+      alice.send({ type: 'typing.send', conversationId: 'conv-1', recipientDeviceIds: [BOB_DEV], payload: 'AAAA' });
+      alice.send({ type: 'envelope.ack', envelopeIds: ['env-1'] });
+      expect((await alice.nextFrame()).type).toBe('envelope.ack.ok');
+      await expectStillOpen(alice);
+      await new Promise((r) => setTimeout(r, 1_000));
+      expect(alice.ws.readyState).toBe(WebSocket.OPEN);
+      expect(unhandled).toEqual([]);
+    });
+
+    it('an acknowledgement that fails is answered with an error and keeps the connection', async () => {
+      const alice = await connected(ALICE, ALICE_DEV);
+      await grpcHost?.stop();
+      grpcHost = undefined;
+      alice.send({ type: 'envelope.ack', envelopeIds: ['env-1'] });
+      expect(await alice.nextFrame()).toEqual({ type: 'error', code: 'ACK_FAILED' });
+      await expectStillOpen(alice);
+      expect(unhandled).toEqual([]);
+    });
+
+    it('survives a Valkey connection that keeps dropping', async () => {
+      const bob = await connected(BOB, BOB_DEV);
+      for (let i = 0; i < 40; i++) {
+        proxy.cut();
+        await new Promise((r) => setTimeout(r, 5 + (i % 8) * 10));
+        await proxy.restore();
+        await new Promise((r) => setTimeout(r, 40 + (i % 7) * 15));
+      }
+      await expectDelivery(bob, BOB_DEV);
+      expect(unhandled).toEqual([]);
+    });
   });
 });

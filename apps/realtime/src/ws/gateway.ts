@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { Inject, Injectable, type OnApplicationShutdown } from '@nestjs/common';
+import { Inject, Injectable, Logger, type BeforeApplicationShutdown } from '@nestjs/common';
 import type { AccessClaims } from '@wisetalk/server-kernel';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { callChannel, parseCallPubSubFrame } from '../calls/call-signaling';
@@ -15,7 +15,11 @@ import { TokenBucket } from './rate-limit';
 
 export const WS_CLOSE_RATE_LIMITED = 4429;
 export const WS_CLOSE_BACKPRESSURE = 4408;
+/** Standard "try again later": a dependency failed for this connection. Clients reconnect with backoff. */
+export const WS_CLOSE_UNAVAILABLE = 1013;
 
+/** How long clients get to answer the close frame on shutdown before their sockets are dropped. */
+const SHUTDOWN_GRACE_MS = 3_000;
 const WS_PATH = '/v1/ws';
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_ID_LEN = 128;
@@ -77,9 +81,12 @@ interface ConnectionState {
  * and authorized `presence.subscribe`/`presence.update`.
  */
 @Injectable()
-export class RealtimeGateway implements OnApplicationShutdown {
+export class RealtimeGateway implements BeforeApplicationShutdown {
+  private readonly log = new Logger('realtime-gateway');
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
   private readonly connections = new Set<ConnectionState>();
+  /** Disconnects still releasing their channels and presence in Valkey. */
+  private readonly cleanups = new Set<Promise<void>>();
   private readonly ipConnections = new Map<string, number>();
   private readonly deviceConnections = new Map<string, number>();
   private readonly authTimeoutMs: number;
@@ -118,7 +125,7 @@ export class RealtimeGateway implements OnApplicationShutdown {
     this.trustProxyHops = Math.max(0, config.trustProxyHops ?? 0);
 
     this.wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
-      void this.handleConnection(ws, req);
+      this.handleConnection(ws, req);
     });
 
     if (this.heartbeatIntervalMs > 0) {
@@ -131,8 +138,14 @@ export class RealtimeGateway implements OnApplicationShutdown {
     if (this.httpServer === httpServer) return;
     this.httpServer = httpServer;
     this.upgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
-      if (pathname !== WS_PATH) {
+      // The address is whatever the caller sent; an exception thrown here would stop the process.
+      const url = URL.parse(req.url ?? '/', 'http://localhost');
+      if (url === null) {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (url.pathname !== WS_PATH) {
         socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
         socket.destroy();
         return;
@@ -188,7 +201,19 @@ export class RealtimeGateway implements OnApplicationShutdown {
     this.sendRaw(conn, JSON.stringify(frame));
   }
 
-  private async handleConnection(ws: WebSocket, req: IncomingMessage): Promise<void> {
+  /**
+   * Closes one connection after a dependency failed for it (Valkey is away). The client reconnects with backoff and then
+   * reads its mailbox. An error that escaped here would be an unhandled rejection, which stops the whole process.
+   */
+  private failConnection(conn: ConnectionState, err: unknown): void {
+    if (conn.closed) return;
+    // By class only: a Valkey error can carry the connection URL.
+    this.log.warn(`closing a connection: ${err instanceof Error ? err.name : 'unknown error'}`);
+    conn.ws.close(WS_CLOSE_UNAVAILABLE, 'UNAVAILABLE');
+    void this.cleanup(conn);
+  }
+
+  private handleConnection(ws: WebSocket, req: IncomingMessage): void {
     const ip = clientIpOf(req, this.trustProxyHops);
     const conn: ConnectionState = {
       id: randomUUID(),
@@ -214,33 +239,41 @@ export class RealtimeGateway implements OnApplicationShutdown {
     });
     ws.on('message', (data: RawData) => {
       conn.alive = true;
-      void this.handleMessage(conn, data);
+      this.handleMessage(conn, data).catch((err: unknown) => this.failConnection(conn, err));
     });
 
     const headerAuth = req.headers['authorization'];
     if (headerAuth !== undefined) {
       conn.authInFlight = true;
-      const token = extractBearerToken(headerAuth);
-      const claims = token === undefined ? undefined : this.auth.verifyToken(token);
-      if (claims === undefined) {
-        ws.close(WS_CLOSE_UNAUTHORIZED, 'UNAUTHENTICATED');
-        return;
-      }
-      if (await this.auth.isDeviceRevoked(claims.deviceId)) {
-        this.sendJson(conn, { type: 'auth.revoked', reason: 'DEVICE_REVOKED' });
-        ws.close(WS_CLOSE_UNAUTHORIZED, 'DEVICE_REVOKED');
-        return;
-      }
-      await this.completeAuth(conn, claims);
+      this.authenticate(conn, extractBearerToken(headerAuth)).catch((err: unknown) => this.failConnection(conn, err));
       return;
     }
 
     // Browser WebSocket fallback: await initial `{ type: 'auth', token }` frame.
     conn.authTimer = setTimeout(() => {
-      if (conn.claims === undefined && !conn.closed) {
-        ws.close(WS_CLOSE_UNAUTHORIZED, 'AUTH_TIMEOUT');
+      if (conn.claims !== undefined || conn.closed) return;
+      if (conn.authInFlight) {
+        // The client did send its token; checking it is what takes too long.
+        this.failConnection(conn, new Error('auth check timed out'));
+        return;
       }
+      ws.close(WS_CLOSE_UNAUTHORIZED, 'AUTH_TIMEOUT');
     }, this.authTimeoutMs);
+  }
+
+  /** Checks the token and the revocation marker; a failed check rejects, so the device is never let in unchecked. */
+  private async authenticate(conn: ConnectionState, token: unknown): Promise<void> {
+    const claims = this.auth.verifyToken(token);
+    if (claims === undefined) {
+      conn.ws.close(WS_CLOSE_UNAUTHORIZED, 'UNAUTHENTICATED');
+      return;
+    }
+    if (await this.auth.isDeviceRevoked(claims.deviceId)) {
+      this.sendJson(conn, { type: 'auth.revoked', reason: 'DEVICE_REVOKED' });
+      conn.ws.close(WS_CLOSE_UNAUTHORIZED, 'DEVICE_REVOKED');
+      return;
+    }
+    await this.completeAuth(conn, claims);
   }
 
   private scheduleExpiry(conn: ConnectionState, claims: AccessClaims): void {
@@ -389,17 +422,7 @@ export class RealtimeGateway implements OnApplicationShutdown {
         return;
       }
       conn.authInFlight = true;
-      const claims = this.auth.verifyToken(frame['token']);
-      if (claims === undefined) {
-        conn.ws.close(WS_CLOSE_UNAUTHORIZED, 'UNAUTHENTICATED');
-        return;
-      }
-      if (await this.auth.isDeviceRevoked(claims.deviceId)) {
-        this.sendJson(conn, { type: 'auth.revoked', reason: 'DEVICE_REVOKED' });
-        conn.ws.close(WS_CLOSE_UNAUTHORIZED, 'DEVICE_REVOKED');
-        return;
-      }
-      await this.completeAuth(conn, claims);
+      await this.authenticate(conn, frame['token']);
       return;
     }
 
@@ -544,7 +567,13 @@ export class RealtimeGateway implements OnApplicationShutdown {
     }
   }
 
-  private async cleanup(conn: ConnectionState): Promise<void> {
+  private cleanup(conn: ConnectionState): Promise<void> {
+    const done = this.release(conn).finally(() => this.cleanups.delete(done));
+    this.cleanups.add(done);
+    return done;
+  }
+
+  private async release(conn: ConnectionState): Promise<void> {
     if (conn.closed) return;
     conn.closed = true;
     this.connections.delete(conn);
@@ -599,7 +628,11 @@ export class RealtimeGateway implements OnApplicationShutdown {
     }
   }
 
-  async onApplicationShutdown(): Promise<void> {
+  /**
+   * Runs before the HTTP server closes: that waits for every open socket, WebSockets included, so closing them any later
+   * would never happen.
+   */
+  async beforeApplicationShutdown(): Promise<void> {
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
@@ -607,11 +640,18 @@ export class RealtimeGateway implements OnApplicationShutdown {
     if (this.httpServer !== undefined && this.upgradeHandler !== undefined) {
       this.httpServer.off('upgrade', this.upgradeHandler);
     }
-    const active = [...this.connections];
-    for (const conn of active) {
+    for (const conn of [...this.connections]) {
       conn.ws.close(1001, 'SHUTDOWN');
+      void this.cleanup(conn);
     }
-    await Promise.allSettled(active.map((c) => this.cleanup(c)));
+    const dropSilent = setTimeout(() => {
+      for (const ws of this.wss.clients) ws.terminate();
+    }, SHUTDOWN_GRACE_MS);
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
+    clearTimeout(dropSilent);
+    // Also those of clients that left just before: Valkey is closed right after this.
+    await Promise.all(this.cleanups);
+    // One half-sent HTTP request would keep the server open too.
+    this.httpServer?.closeAllConnections();
   }
 }

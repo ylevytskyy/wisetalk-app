@@ -130,6 +130,85 @@ describe('DeliverySubscriber batching & concurrency', () => {
   });
 });
 
+describe('DeliverySubscriber when SUBSCRIBE fails', () => {
+  function pendingSubscribe() {
+    const sub = new FakeValkey();
+    const settle: Array<{ ok(): void; fail(): void }> = [];
+    sub.subscribe = (...channels: string[]) => {
+      sub.subscribeCalls.push(channels);
+      return new Promise<number>((resolve, reject) => {
+        settle.push({ ok: () => resolve(channels.length), fail: () => reject(new Error('down')) });
+      });
+    };
+    return { sub, settle, subscriber: new DeliverySubscriber(sub as unknown as Valkey, sub as unknown as Valkey, {} as never) };
+  }
+
+  it('subscribes again after a failure that two connections were waiting for', async () => {
+    const { sub, settle, subscriber } = pendingSubscribe();
+    const first = subscriber.subscribe('mailbox:d1', vi.fn());
+    const second = subscriber.subscribe('mailbox:d1', vi.fn());
+    settle[0]!.fail();
+    await expect(first).rejects.toThrow('down');
+    await expect(second).rejects.toThrow('down');
+
+    const handler = vi.fn();
+    const third = subscriber.subscribe('mailbox:d1', handler);
+    expect(sub.subscribeCalls).toHaveLength(2);
+    settle[1]!.ok();
+    await third;
+    sub.emit('message', 'mailbox:d1', 'hello');
+    expect(handler).toHaveBeenCalledWith('hello');
+  });
+
+  it('subscribes all channels again when the connection is ready, and retries when that fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const sub = new FakeValkey();
+      const subscriber = new DeliverySubscriber(sub as unknown as Valkey, sub as unknown as Valkey, {} as never);
+      await subscriber.subscribeMany([
+        { channel: 'mailbox:d1', handler: vi.fn() },
+        { channel: 'revoked:d1', handler: vi.fn() },
+      ]);
+      const subscribe = vi.spyOn(sub, 'subscribe').mockRejectedValueOnce(new Error('down'));
+      sub.emit('ready');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe.mock.calls).toEqual([['mailbox:d1', 'revoked:d1']]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('subscribes every channel again when there are more than one batch', async () => {
+    const sub = new FakeValkey();
+    const subscriber = new DeliverySubscriber(sub as unknown as Valkey, sub as unknown as Valkey, {} as never);
+    const channels = Array.from({ length: 2_500 }, (_, i) => `mailbox:d${i}`);
+    await subscriber.subscribeMany(channels.map((channel) => ({ channel, handler: vi.fn() })));
+    sub.subscribeCalls = [];
+    sub.emit('ready');
+    expect(sub.subscribeCalls.map((c) => c.length)).toEqual([1_000, 1_000, 500]);
+    expect(sub.subscribeCalls.flat()).toEqual(channels);
+  });
+
+  it('a late failure does not remove a newer subscription to the same channel', async () => {
+    const { sub, settle, subscriber } = pendingSubscribe();
+    const gone = vi.fn();
+    const first = subscriber.subscribe('mailbox:d1', gone);
+    await subscriber.unsubscribe('mailbox:d1', gone);
+    const handler = vi.fn();
+    const second = subscriber.subscribe('mailbox:d1', handler);
+    settle[1]!.ok();
+    await second;
+    settle[0]!.fail();
+    await expect(first).rejects.toThrow('down');
+    sub.emit('message', 'mailbox:d1', 'hello');
+    expect(handler).toHaveBeenCalledWith('hello');
+  });
+});
+
 describe('RealtimeGateway M10 security & hot-path hardening', () => {
   const keys = makeKeys();
   const sign = createAccessTokenSigner({ kid: 'k1', privateKeyPem: keys.privateKeyPem });
@@ -143,7 +222,7 @@ describe('RealtimeGateway M10 security & hot-path hardening', () => {
     }
     openSockets = [];
     if (gateway !== undefined) {
-      await gateway.onApplicationShutdown();
+      await gateway.beforeApplicationShutdown();
       gateway = undefined;
     }
     if (server !== undefined) {
