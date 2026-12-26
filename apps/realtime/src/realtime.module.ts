@@ -8,8 +8,11 @@ import { PresenceService } from './presence/presence.service';
 import { PrivacyService } from './presence/privacy.service';
 import { REALTIME_CONFIG, REALTIME_SUB_VALKEY, REALTIME_VALKEY, type RealtimeConfig } from './realtime.config';
 import { RevocationConsumer } from './revocation/revocation.consumer';
+import { settleWithin } from './settle-within';
 import { WsAuthService } from './ws/auth';
 import { RealtimeGateway } from './ws/gateway';
+
+const QUIT_GRACE_MS = 1_000;
 
 @Injectable()
 class ValkeyLifecycle implements OnApplicationShutdown {
@@ -19,7 +22,10 @@ class ValkeyLifecycle implements OnApplicationShutdown {
   ) {}
 
   async onApplicationShutdown(): Promise<void> {
-    await Promise.allSettled([this.subValkey.quit(), this.valkey.quit()]);
+    // While Valkey is away, QUIT waits behind the commands queued for it.
+    await settleWithin(Promise.allSettled([this.subValkey.quit(), this.valkey.quit()]), QUIT_GRACE_MS);
+    this.subValkey.disconnect();
+    this.valkey.disconnect();
   }
 }
 

@@ -10,6 +10,7 @@ import { deviceChannel, parseDevicePubSubFrame, parseRevokedPubSubMessage, revok
 import { PresenceService, presenceChannel } from '../presence/presence.service';
 import { PrivacyService } from '../presence/privacy.service';
 import { REALTIME_CONFIG, type RealtimeConfig } from '../realtime.config';
+import { settleWithin } from '../settle-within';
 import { extractBearerToken, WS_CLOSE_UNAUTHORIZED, WsAuthService } from './auth';
 import { TokenBucket } from './rate-limit';
 
@@ -18,8 +19,10 @@ export const WS_CLOSE_BACKPRESSURE = 4408;
 /** Standard "try again later": a dependency failed for this connection. Clients reconnect with backoff. */
 export const WS_CLOSE_UNAVAILABLE = 1013;
 
-/** How long clients get to answer the close frame on shutdown before their sockets are dropped. */
+/** How long clients and requests in progress get on shutdown before their sockets are dropped. */
 const SHUTDOWN_GRACE_MS = 3_000;
+/** How long shutdown then waits for Valkey to take the last disconnects: it may be away. */
+const RELEASE_GRACE_MS = 2_000;
 const WS_PATH = '/v1/ws';
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_ID_LEN = 128;
@@ -644,14 +647,16 @@ export class RealtimeGateway implements BeforeApplicationShutdown {
       conn.ws.close(1001, 'SHUTDOWN');
       void this.cleanup(conn);
     }
-    const dropSilent = setTimeout(() => {
+    // Repeats until the HTTP server has closed: a half-sent request that arrives meanwhile would keep it open too.
+    const dropOpen = setInterval(() => {
       for (const ws of this.wss.clients) ws.terminate();
+      this.httpServer?.closeAllConnections();
     }, SHUTDOWN_GRACE_MS);
+    dropOpen.unref();
+    this.httpServer?.once('close', () => clearInterval(dropOpen));
+
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
-    clearTimeout(dropSilent);
     // Also those of clients that left just before: Valkey is closed right after this.
-    await Promise.all(this.cleanups);
-    // One half-sent HTTP request would keep the server open too.
-    this.httpServer?.closeAllConnections();
+    await settleWithin(Promise.all(this.cleanups), RELEASE_GRACE_MS);
   }
 }

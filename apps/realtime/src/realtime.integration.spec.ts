@@ -13,7 +13,8 @@ import { createAccessTokenSigner, createValkey, type Valkey } from '@wisetalk/se
 import { startValkey, type TestValkey } from '@wisetalk/server-testing';
 import { createRealtime } from './realtime.app';
 import { WS_CLOSE_UNAUTHORIZED } from './ws/auth';
-import { WS_CLOSE_UNAVAILABLE } from './ws/gateway';
+import { REALTIME_VALKEY } from './realtime.config';
+import { RealtimeGateway, WS_CLOSE_UNAVAILABLE } from './ws/gateway';
 import { startCuttableProxy, type CuttableProxy } from './test-support/cuttable-proxy';
 import { floorLastSeenBucket, LAST_SEEN_TTL_SECONDS, lastSeenKey, PresenceService } from './presence/presence.service';
 
@@ -568,21 +569,54 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
     }
   });
 
-  it('shuts down while an HTTP request is only half sent', async () => {
-    await startStack();
-    const { port } = new URL(httpUrl);
-    const socket = net.connect(Number(port), '127.0.0.1');
-    socket.on('error', () => undefined);
-    await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
-    socket.write('GET /health HTTP/1.1\r\nHost: localhost\r\n');
-    await new Promise((resolve) => setTimeout(resolve, 200));
-
+  /** Resolves to whether the app stopped within 9 seconds. */
+  async function stopApp(): Promise<string> {
     const stopping = app!.close();
     app = undefined;
-    const tooLong = new Promise((resolve) => setTimeout(() => resolve('still running after 5 s'), 5_000));
-    const outcome = await Promise.race([stopping.then(() => 'stopped'), tooLong]);
-    socket.destroy();
+    const tooLong = new Promise<string>((resolve) => setTimeout(() => resolve('still running after 9 s'), 9_000));
+    return await Promise.race([stopping.then(() => 'stopped'), tooLong]);
+  }
+
+  it('shuts down while HTTP requests are only half sent, one of them started during the shutdown', async () => {
+    await startStack();
+    const { port } = new URL(httpUrl);
+    const sockets: net.Socket[] = [];
+    const sendHalf = async () => {
+      const socket = net.connect(Number(port), '127.0.0.1');
+      sockets.push(socket);
+      socket.on('error', () => undefined);
+      await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
+      socket.write('GET /health HTTP/1.1\r\nHost: localhost\r\n');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    };
+    await sendHalf();
+    const gateway = app!.get(RealtimeGateway);
+    const closeGateway = gateway.beforeApplicationShutdown.bind(gateway);
+    gateway.beforeApplicationShutdown = async () => {
+      await closeGateway();
+      await sendHalf();
+    };
+
+    const outcome = await stopApp();
+    for (const socket of sockets) socket.destroy();
     expect(outcome).toBe('stopped');
+  });
+
+  it('lets a request in progress finish on shutdown', async () => {
+    await startStack();
+    const valkey = app!.get<Valkey>(REALTIME_VALKEY);
+    let begun = false;
+    valkey.ping = (async () => {
+      begun = true;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return 'PONG';
+    }) as Valkey['ping'];
+    const answer = fetch(`${httpUrl}/ready`);
+    while (!begun) await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const stopped = stopApp();
+    expect((await answer).status).toBe(200);
+    expect(await stopped).toBe('stopped');
   });
 
   it('waits on shutdown for a client that left just before to be marked offline', async () => {
@@ -638,6 +672,13 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
       expect((await client.nextFrame()).type).toBe('auth.ok');
       return client;
     }
+
+    it('shuts down with a connected client when Valkey stops answering', async () => {
+      const alice = await connected(ALICE, ALICE_DEV);
+      proxy.freeze();
+      expect(await stopApp()).toBe('stopped');
+      expect((await alice.closed).code).toBe(1001);
+    });
 
     async function expectStillOpen(client: TestWsClient): Promise<void> {
       client.send({ type: 'no.such.frame' });
