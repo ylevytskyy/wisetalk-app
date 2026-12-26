@@ -155,11 +155,7 @@ export default function AppLayout() {
               () => undefined,
               () => undefined,
             ),
-          isGroupConversation: async (conversationId) => {
-            if (activeGroups === undefined) return false;
-            const refreshed = await activeGroups.refreshGroup(conversationId).catch(() => null);
-            return refreshed !== null;
-          },
+          isGroupConversation: (conversationId) => activeGroups?.isGroupConversation(conversationId) ?? false,
           getOwnDeviceIds,
         });
         if (cancelled) {

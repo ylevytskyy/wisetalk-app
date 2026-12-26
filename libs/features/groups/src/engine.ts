@@ -855,23 +855,40 @@ export class GroupsEngine {
     return conv;
   }
 
+  /**
+   * Tells whether a received Welcome belongs to a group. The server answers GROUP_NOT_FOUND for a direct chat, while
+   * NOT_A_MEMBER means the group exists and this account is not recorded in it yet.
+   */
+  async isGroupConversation(conversationId: string): Promise<boolean> {
+    try {
+      return (await this.refreshGroup(conversationId)) !== null;
+    } catch (err) {
+      return isNotAMember(err);
+    }
+  }
+
   async refreshGroup(conversationId: string): Promise<StoredConversation | null> {
     let existing = await this.messageStore.getConversation(conversationId);
     const token = await this.getAccessToken();
 
     let details: GroupDetailsDto;
     try {
-      details = await this.groupsApi.getGroup(token, conversationId);
-      // The server delivers a Commit before it records the new members and epoch, so a refresh triggered by that
-      // Commit can still read the old member list.
-      for (const delayMs of STALE_GROUP_RETRY_DELAYS_MS) {
-        if (details.epoch >= (existing?.group?.epoch ?? 0)) break;
+      // The server delivers a Commit or a Welcome before it records the new members and epoch, so a refresh
+      // triggered by one can still read the old member list, or be refused as a non-member.
+      for (let attempt = 0; ; attempt += 1) {
+        const delayMs = STALE_GROUP_RETRY_DELAYS_MS[attempt];
+        try {
+          details = await this.groupsApi.getGroup(token, conversationId);
+          if (delayMs === undefined || details.epoch >= (existing?.group?.epoch ?? 0)) break;
+        } catch (err) {
+          if (delayMs === undefined || !isNotAMember(err) || existing?.group?.removed === true) throw err;
+        }
         await this.sleep(delayMs);
         existing = await this.messageStore.getConversation(conversationId);
-        details = await this.groupsApi.getGroup(token, conversationId);
       }
     } catch (err) {
-      if (isNotAMember(err) && existing?.group !== undefined) {
+      // A group without members was never loaded: the server has not recorded this account yet.
+      if (isNotAMember(err) && existing?.group !== undefined && existing.group.members.length > 0) {
         const removedConv: StoredConversation = {
           ...existing,
           updatedAt: this.now(),
