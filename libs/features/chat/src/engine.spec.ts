@@ -917,6 +917,24 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       expect(t.backend.getMailboxCount('dev-bob')).toBe(0);
     });
 
+    it('keeps holding the group when reading the mailbox stops at another envelope', async () => {
+      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 60_000 });
+      await t.inviteBob();
+      await t.bob.drainMailbox();
+      const waiting = t.backend.mailboxes.get('dev-bob')!;
+      const broken = { ...waiting[0]!, envelopeId: 'broken', conversationId: t.dm.groupId, kind: 'application' as const, payload: 'AAAA', seq: 0.5 };
+      t.backend.mailboxes.set('dev-bob', [broken, ...waiting]);
+      await expect(t.bob.drainMailbox()).rejects.toThrow();
+      await t.aliceRotatesKeys();
+      await t.aliceWritesInGroup('After the key rotation');
+
+      t.backend.mailboxes.set('dev-bob', t.backend.mailboxes.get('dev-bob')!.filter((e) => e.envelopeId !== 'broken'));
+      t.lookup.answer = async () => true;
+      await t.bob.drainMailbox();
+      expect(t.commits).toEqual([t.groupId]);
+      expect((t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).map((m) => m.body)).toEqual(['After the key rotation']);
+    });
+
     it('stops asking once the engine is stopped', async () => {
       const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 20 });
       const answer = vi.fn(async () => undefined);

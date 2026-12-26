@@ -59,6 +59,8 @@ import {
 import { reconcileConcurrentStart } from './reconcile';
 
 const DEFAULT_TYPING_TTL_MS = 5_000;
+const DEFAULT_WELCOME_RETRY_MS = 5_000;
+const MAX_WELCOME_RETRY_MS = 60_000;
 const MAX_GROUP_RECEIPT_ACCOUNTS = 32;
 const MAX_GROUP_TYPING_DEVICES = 64;
 const DEFAULT_PRIVACY_SETTINGS: PrivacySettings = {
@@ -158,8 +160,13 @@ export interface ChatEngineOptions {
     isRemoval: boolean;
     removedSelf?: boolean;
   }) => Promise<void> | void;
-  /** Optional DI predicate to disambiguate a group Welcome from a 1:1 Welcome. */
-  isGroupConversation?: (conversationId: string) => Promise<boolean> | boolean;
+  /**
+   * Optional DI predicate to disambiguate a group Welcome from a 1:1 Welcome. `undefined` or a rejection means
+   * "cannot tell now": the Welcome then waits in the Mailbox and is never taken for a 1:1 chat.
+   */
+  isGroupConversation?: (conversationId: string) => Promise<boolean | undefined> | boolean | undefined;
+  /** First delay before asking again about a Welcome of unknown kind; doubles up to a minute. */
+  welcomeRetryMs?: number;
   /** Optional persistence for the own profile name. Without it the name only lives for this engine instance. */
   profileNameStore?: ProfileNameStore;
   /** Optional DI provider returning all active device IDs of this Account (for multi-device DM creation & own-device sync, M9). */
@@ -243,7 +250,8 @@ export class ChatEngine {
     isRemoval: boolean;
     removedSelf?: boolean;
   }) => Promise<void> | void;
-  private readonly isGroupConversation?: (conversationId: string) => Promise<boolean> | boolean;
+  private readonly isGroupConversation?: (conversationId: string) => Promise<boolean | undefined> | boolean | undefined;
+  private readonly welcomeRetryMs: number;
   private readonly getOwnDeviceIds?: () => Promise<string[]>;
   private readonly now: () => number;
   private readonly generateId: () => string;
@@ -261,6 +269,13 @@ export class ChatEngine {
    */
   private readonly trustedDeviceToAccount = new Map<string, string>();
   private readonly processedEnvelopeIds = new Set<string>();
+  /**
+   * Conversations whose Welcome waits in the Mailbox because its kind is unknown. Their later envelopes wait too:
+   * a Commit processed before the Welcome would be lost.
+   */
+  private readonly heldConversationIds = new Set<string>();
+  private welcomeRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private welcomeRetryCount = 0;
   private readonly typingByConversation = new Map<string, boolean>();
   private readonly typingSendersByConversation = new Map<string, Map<string, number>>();
   private readonly typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -319,6 +334,7 @@ export class ChatEngine {
     this.onGroupSystemEventReceived = options.onGroupSystemEventReceived;
     this.onMlsEpochAdvanced = options.onMlsEpochAdvanced;
     this.isGroupConversation = options.isGroupConversation;
+    this.welcomeRetryMs = options.welcomeRetryMs ?? DEFAULT_WELCOME_RETRY_MS;
     this.getOwnDeviceIds = options.getOwnDeviceIds;
     this.now = options.now ?? Date.now;
     this.generateId = options.generateId ?? defaultGenerateId;
@@ -375,6 +391,9 @@ export class ChatEngine {
 
   stop(): void {
     this.started = false;
+    clearTimeout(this.welcomeRetryTimer);
+    this.welcomeRetryTimer = undefined;
+    this.welcomeRetryCount = 0;
     for (const timer of this.typingTimers.values()) {
       clearTimeout(timer);
     }
@@ -1259,6 +1278,19 @@ export class ChatEngine {
   }
 
   private async drainMailboxInternal(): Promise<void> {
+    const heldBefore = [...this.heldConversationIds];
+    try {
+      await this.drainMailboxPages();
+    } catch (err) {
+      // The drain may have stopped before it reached a held Welcome.
+      for (const id of heldBefore) this.heldConversationIds.add(id);
+      if (this.heldConversationIds.size > 0) this.scheduleWelcomeRetry();
+      throw err;
+    }
+    if (this.heldConversationIds.size === 0) this.welcomeRetryCount = 0;
+  }
+
+  private async drainMailboxPages(): Promise<void> {
     let afterSeq = 0;
     let hasMore = true;
     const toAck: string[] = [];
@@ -1266,6 +1298,8 @@ export class ChatEngine {
     while (hasMore) {
       const token = await this.getAccessToken();
       const page = await this.messagingApi.fetchMailbox(token, { afterSeq });
+      // The first page starts from the oldest envelope, so every held Welcome is seen again before what follows it.
+      if (afterSeq === 0) this.heldConversationIds.clear();
       for (const envelope of page.envelopes) {
         afterSeq = Math.max(afterSeq, envelope.seq);
         const handled = await this.processEnvelope(envelope);
@@ -1279,6 +1313,28 @@ export class ChatEngine {
     if (toAck.length > 0) {
       const token = await this.getAccessToken();
       await this.messagingApi.ackMailbox(token, toAck);
+    }
+  }
+
+  /** Nothing else drains the Mailbox while the socket stays open, so a held Welcome needs its own retry. */
+  private scheduleWelcomeRetry(): void {
+    if (!this.started || this.welcomeRetryTimer !== undefined) return;
+    const delayMs = Math.min(this.welcomeRetryMs * 2 ** this.welcomeRetryCount, MAX_WELCOME_RETRY_MS);
+    this.welcomeRetryCount += 1;
+    this.welcomeRetryTimer = setTimeout(() => {
+      this.welcomeRetryTimer = undefined;
+      // A failed drain schedules the next try itself.
+      this.drainMailbox().catch(() => undefined);
+    }, delayMs);
+  }
+
+  /** `undefined` when it cannot be told now whether the conversation is a group. */
+  private async askIsGroup(conversationId: string): Promise<boolean | undefined> {
+    if (this.conversations.get(conversationId)?.kind === 'group') return true;
+    try {
+      return await this.isGroupConversation?.(conversationId);
+    } catch {
+      return undefined;
     }
   }
 
@@ -1298,11 +1354,21 @@ export class ChatEngine {
     if (this.processedEnvelopeIds.has(envelope.envelopeId)) {
       return true;
     }
+    if (this.heldConversationIds.has(envelope.conversationId)) {
+      return false;
+    }
 
     const rawBytes = fromBase64(envelope.payload);
 
     if (envelope.kind === 'welcome') {
-      const joinedGroupId = await this.processWelcome(envelope, rawBytes);
+      // Asked before joining: a Welcome can be opened only once, so it must stay unopened to be held.
+      const isGroup = await this.askIsGroup(envelope.conversationId);
+      if (isGroup === undefined && this.isGroupConversation !== undefined) {
+        this.heldConversationIds.add(envelope.conversationId);
+        this.scheduleWelcomeRetry();
+        return false;
+      }
+      const joinedGroupId = await this.processWelcome(envelope, rawBytes, isGroup);
       await this.shareProfileName(this.resolveConversation(joinedGroupId));
       this.processedEnvelopeIds.add(envelope.envelopeId);
       return true;
@@ -1366,7 +1432,11 @@ export class ChatEngine {
     await this.reloadConversationInternal(localConvId);
   }
 
-  private async processWelcome(envelope: MailboxEnvelope | EnvelopeDeliverFrame, welcomeBytes: Uint8Array): Promise<string> {
+  private async processWelcome(
+    envelope: MailboxEnvelope | EnvelopeDeliverFrame,
+    welcomeBytes: Uint8Array,
+    envelopeIsGroup: boolean | undefined,
+  ): Promise<string> {
     const joined = await this.crypto.joinFromWelcome(welcomeBytes);
     await this.persistMlsState();
 
@@ -1376,11 +1446,13 @@ export class ChatEngine {
       this.isGroupConversation === undefined && this.crypto.listGroupMembers !== undefined
         ? await this.crypto.listGroupMembers(joined.groupId).catch(() => [])
         : [];
+    // The sender picks the envelope's conversation id. If the Welcome opens another group, ask about that one, and
+    // take "cannot tell" for a group: a direct chat's messages are never re-sent into a group.
+    const askedIsGroup =
+      incomingGroupId === envelope.conversationId ? envelopeIsGroup : ((await this.askIsGroup(incomingGroupId)) ?? true);
     const isGroup =
       existingById?.kind === 'group' ||
-      (this.isGroupConversation !== undefined
-        ? (await this.isGroupConversation(incomingGroupId)) === true
-        : mlsMembers.length > 2);
+      (this.isGroupConversation !== undefined ? askedIsGroup === true : mlsMembers.length > 2);
 
     if (isGroup) {
       const ts = this.now();
