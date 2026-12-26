@@ -810,11 +810,12 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
 
       const lookup: { answer: () => Promise<boolean | undefined> } = { answer: async () => undefined };
       const commits: string[] = [];
+      const bobApis = backend.createClientApis('acc-bob', 'dev-bob');
       const bob = new ChatEngine({
         accountId: 'acc-bob',
         deviceId: 'dev-bob',
         getAccessToken: async () => 'jwt-bob',
-        ...backend.createClientApis('acc-bob', 'dev-bob'),
+        ...bobApis,
         messageStore: createMemoryMessageStore(),
         mlsStateStore: createMemoryMlsStateStore(),
         crypto: bobWasm.crypto,
@@ -869,7 +870,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
         ['dev-alice', 'dev-carol'].flatMap((id) =>
           (backend.mailboxes.get(id) ?? []).filter((e) => e.conversationId === groupId && e.senderDeviceId === 'dev-bob'),
         );
-      return { backend, bob, dm, groupId, lookup, commits, inviteBob, aliceWritesInGroup, aliceRotatesKeys, sentIntoGroupByBob };
+      return { backend, bob, bobApis, dm, groupId, lookup, commits, inviteBob, aliceWritesInGroup, aliceRotatesKeys, sentIntoGroupByBob };
     }
 
     it.each([
@@ -933,6 +934,21 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       await t.bob.drainMailbox();
       expect(t.commits).toEqual([t.groupId]);
       expect((t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).map((m) => m.body)).toEqual(['After the key rotation']);
+    });
+
+    it('shows new messages of an opened group even when reading the mailbox stops after its Welcome', async () => {
+      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 60_000 });
+      await t.inviteBob();
+      await t.aliceWritesInGroup('Waited');
+      await t.bob.drainMailbox();
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(2);
+
+      t.lookup.answer = async () => true;
+      vi.spyOn(t.bobApis.messagingApi, 'sendMessageEnvelope').mockRejectedValueOnce(new Error('network down'));
+      await expect(t.bob.drainMailbox()).rejects.toThrow('network down');
+
+      await t.aliceWritesInGroup('Live');
+      await waitFor(() => (t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).some((m) => m.body === 'Live'));
     });
 
     it('stops asking once the engine is stopped', async () => {

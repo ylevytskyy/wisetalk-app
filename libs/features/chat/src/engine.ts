@@ -274,6 +274,8 @@ export class ChatEngine {
    * a Commit processed before the Welcome would be lost.
    */
   private readonly heldConversationIds = new Set<string>();
+  /** Held conversations whose Welcome the running drain has not opened yet; held again if the drain fails. */
+  private readonly unreachedHeldIds = new Set<string>();
   private welcomeRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private welcomeRetryCount = 0;
   private readonly typingByConversation = new Map<string, boolean>();
@@ -1278,12 +1280,11 @@ export class ChatEngine {
   }
 
   private async drainMailboxInternal(): Promise<void> {
-    const heldBefore = [...this.heldConversationIds];
+    this.unreachedHeldIds.clear();
     try {
       await this.drainMailboxPages();
     } catch (err) {
-      // The drain may have stopped before it reached a held Welcome.
-      for (const id of heldBefore) this.heldConversationIds.add(id);
+      for (const id of this.unreachedHeldIds) this.heldConversationIds.add(id);
       if (this.heldConversationIds.size > 0) this.scheduleWelcomeRetry();
       throw err;
     }
@@ -1299,7 +1300,10 @@ export class ChatEngine {
       const token = await this.getAccessToken();
       const page = await this.messagingApi.fetchMailbox(token, { afterSeq });
       // The first page starts from the oldest envelope, so every held Welcome is seen again before what follows it.
-      if (afterSeq === 0) this.heldConversationIds.clear();
+      if (afterSeq === 0) {
+        for (const id of this.heldConversationIds) this.unreachedHeldIds.add(id);
+        this.heldConversationIds.clear();
+      }
       for (const envelope of page.envelopes) {
         afterSeq = Math.max(afterSeq, envelope.seq);
         const handled = await this.processEnvelope(envelope);
@@ -1438,6 +1442,7 @@ export class ChatEngine {
     envelopeIsGroup: boolean | undefined,
   ): Promise<string> {
     const joined = await this.crypto.joinFromWelcome(welcomeBytes);
+    this.unreachedHeldIds.delete(envelope.conversationId);
     await this.persistMlsState();
 
     const incomingGroupId = bytesToHex(joined.groupId);
