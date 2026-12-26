@@ -171,7 +171,7 @@ test('a fresh Ukrainian browser registers a Device with a +380 number, a code fr
         };
       }),
   );
-  expect(stored.map((s) => s.key).sort()).toEqual(['device', 'install-id', 'notices', 'pin-state']);
+  expect(stored.map((s) => s.key).sort()).toEqual(['device', 'history-owner', 'install-id', 'notices', 'pin-state']);
   expect(stored.every((s) => s.sealed)).toBe(true);
   expect(stored.every((s) => !s.text.includes(deviceId) && !s.text.includes(PIN))).toBe(true);
 
