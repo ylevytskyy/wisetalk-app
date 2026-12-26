@@ -200,6 +200,8 @@ export class CallEngine {
   private latestRotationEpoch = -1;
   private emittedCallEvents = new Set<string>();
   private disposed = false;
+  /** Changes whenever a call starts, ends or is replaced: a late reply for an earlier call must not touch this one. */
+  private attempt = 0;
 
   constructor(deps: CallEngineDeps) {
     this.callsApi = deps.callsApi;
@@ -325,24 +327,19 @@ export class CallEngine {
       startedAtMs: this.now(),
     });
 
+    const attempt = this.attempt;
     try {
       await this.connectAdapter(started.livekitUrl, started.livekitToken, keyMaterial.keyHex, callType, keyIndex);
     } catch (err) {
       if (err instanceof ConnectSupersededError && !this.disposed) return;
       const code = this.mapErrorCode(err);
-      this.pendingOutgoingMedia = null;
+      if (this.attempt === attempt) this.pendingOutgoingMedia = null;
       try {
         await this.callsApi.cancelCall(token, started.callId);
       } catch {
         // Best-effort cancel if adapter connect failed after startCall succeeded.
       }
-      await this.teardownMedia();
-      this.updateSnapshot({
-        ...this.snapshot,
-        phase: 'ended',
-        endedAtMs: this.now(),
-        errorCode: code,
-      });
+      if (!(await this.failAttempt(attempt, code))) return;
       throw new Error(code);
     }
   }
@@ -416,10 +413,13 @@ export class CallEngine {
       startedAtMs: this.now(),
     });
 
+    const attempt = this.attempt;
     let accessToken: string | null = null;
     let joinedOnServer = false;
+    let entering = false;
     try {
       accessToken = await this.getAccessToken();
+      if (this.attempt !== attempt) return;
       const joined = await this.callsApi.joinCall(accessToken, callId);
       joinedOnServer = true;
 
@@ -430,13 +430,15 @@ export class CallEngine {
       }
 
       // Left while the join was on its way: do not enter the room any more.
-      if (this.disposed || !this.isConnecting(callId)) {
-        await this.callsApi.leaveCall?.(accessToken, callId).catch(() => undefined);
+      if (this.disposed || this.attempt !== attempt) {
+        // Unless the user has already joined the same call again.
+        if (!this.isLiveIn(callId)) await this.callsApi.leaveCall?.(accessToken, callId).catch(() => undefined);
         return;
       }
 
       // enterActiveGroupCall owns server leaveCall rollback if LiveKit connect fails.
       joinedOnServer = false;
+      entering = true;
       await this.enterActiveGroupCall({
         token: accessToken,
         callId: joined.callId,
@@ -449,22 +451,17 @@ export class CallEngine {
         direction: 'incoming',
       });
     } catch (err) {
+      // enterActiveGroupCall has already ended the call.
+      if (entering) throw err;
       const code = this.mapErrorCode(err);
-      if (joinedOnServer && accessToken !== null) {
+      if (joinedOnServer && accessToken !== null && (this.attempt === attempt || !this.isLiveIn(callId))) {
         try {
           await this.callsApi.leaveCall?.(accessToken, callId);
         } catch {
           // Best-effort rollback if adapter connect failed.
         }
       }
-      await this.teardownMedia();
-      this.updateSnapshot({
-        ...this.snapshot,
-        phase: 'ended',
-        endedAtMs: this.now(),
-        errorCode: code,
-      });
-      throw new Error(code);
+      if (await this.failAttempt(attempt, code)) throw new Error(code);
     }
   }
 
@@ -474,8 +471,10 @@ export class CallEngine {
     const conversationId = this.snapshot.conversationId;
     if (!callId || this.snapshot.callKind !== 'group') return;
 
+    const { callType, startedAtMs } = this.snapshot;
     const endedAtMs = this.now();
     this.stopConnecting(endedAtMs);
+    const attempt = this.attempt;
     // Leave the LiveKit room before signalling (see endCall): the last leaver's request deletes the room.
     await this.teardownMedia();
 
@@ -496,8 +495,8 @@ export class CallEngine {
         nextActive[conversationId] = {
           callId,
           conversationId,
-          callType: this.snapshot.callType,
-          startedAtMs: existing?.startedAtMs ?? this.snapshot.startedAtMs ?? endedAtMs,
+          callType,
+          startedAtMs: existing?.startedAtMs ?? startedAtMs ?? endedAtMs,
           participantCount: leaveRes.remainingParticipants,
           participants: existing?.participants ?? [],
         };
@@ -506,9 +505,7 @@ export class CallEngine {
 
     this.updateSnapshot({
       ...this.snapshot,
-      phase: 'ended',
-      endReason: 'completed',
-      endedAtMs,
+      ...(this.attempt === attempt ? { phase: 'ended', endReason: 'completed', endedAtMs } : {}),
       activeGroupCalls: nextActive,
     });
   }
@@ -642,6 +639,7 @@ export class CallEngine {
     }
 
     this.updateSnapshot({ ...this.snapshot, phase: 'connecting' });
+    const attempt = this.attempt;
 
     let acceptedOnServer = false;
     let accessToken: string | null = null;
@@ -656,10 +654,15 @@ export class CallEngine {
       }
 
       accessToken = await this.getAccessToken();
+      if (this.disposed || this.attempt !== attempt) {
+        // Hung up before the answer was sent: the server only takes a decline from us then.
+        await this.callsApi.declineCall(accessToken, invite.callId).catch(() => undefined);
+        return;
+      }
       const accepted = await this.callsApi.acceptCall(accessToken, invite.callId);
       acceptedOnServer = true;
       // Hung up while the answer was on its way: do not enter the room any more.
-      if (this.disposed || !this.isConnecting(invite.callId)) {
+      if (this.disposed || this.attempt !== attempt) {
         await this.callsApi.endCall(accessToken, invite.callId).catch(() => undefined);
         return;
       }
@@ -680,8 +683,10 @@ export class CallEngine {
     } catch (err) {
       if (err instanceof ConnectSupersededError && !this.disposed) return;
       const code = this.mapErrorCode(err);
-      this.pendingInvite = null;
-      await this.teardownMedia();
+      if (this.attempt === attempt) {
+        this.pendingInvite = null;
+        await this.teardownMedia();
+      }
       if (acceptedOnServer && accessToken !== null) {
         try {
           await this.callsApi.endCall(accessToken, invite.callId);
@@ -689,13 +694,8 @@ export class CallEngine {
           // Best-effort end if adapter connect failed after acceptCall succeeded.
         }
       }
-      this.updateSnapshot({
-        ...this.snapshot,
-        phase: 'ended',
-        endedAtMs: this.now(),
-        errorCode: code,
-      });
-      throw new Error(code);
+      if (await this.failAttempt(attempt, code)) throw new Error(code);
+      return;
     }
 
     this.pendingInvite = null;
@@ -712,6 +712,7 @@ export class CallEngine {
     const callId = this.snapshot.callId;
     if (this.snapshot.phase !== 'incoming_ringing' || !callId) return;
 
+    const attempt = this.attempt;
     const isGroup = this.snapshot.callKind === 'group' || this.pendingInvite?.callKind === 'group';
     this.pendingInvite = null;
 
@@ -725,7 +726,9 @@ export class CallEngine {
       }
     }
 
+    if (this.attempt !== attempt) return;
     await this.teardownMedia();
+    if (this.attempt !== attempt) return;
     this.updateSnapshot({
       ...this.snapshot,
       phase: 'ended',
@@ -739,6 +742,7 @@ export class CallEngine {
     const conversationId = this.snapshot.conversationId;
     const callType = this.snapshot.callType;
     if (this.snapshot.phase !== 'outgoing_ringing' || !callId) return;
+    const attempt = this.attempt;
 
     this.pendingOutgoingMedia = null;
     try {
@@ -747,13 +751,15 @@ export class CallEngine {
     } catch {
       // Best-effort cancel signaling.
     }
-    await this.teardownMedia();
-    this.updateSnapshot({
-      ...this.snapshot,
-      phase: 'ended',
-      endReason: 'cancelled',
-      endedAtMs: this.now(),
-    });
+    if (this.attempt === attempt) await this.teardownMedia();
+    if (this.attempt === attempt) {
+      this.updateSnapshot({
+        ...this.snapshot,
+        phase: 'ended',
+        endReason: 'cancelled',
+        endedAtMs: this.now(),
+      });
+    }
     if (conversationId) {
       this.emitCallEventOnce(callId, conversationId, callType, 'cancelled');
     }
@@ -773,6 +779,7 @@ export class CallEngine {
     const connectedAtMs = this.snapshot.connectedAtMs;
     const endedAtMs = this.now();
     this.stopConnecting(endedAtMs);
+    const attempt = this.attempt;
 
     // Leave the LiveKit room before signalling: the server deletes the room on end, and a deletion that
     // reaches a still-connected client makes LiveKit tear its data channels down as an unexpected close.
@@ -784,12 +791,14 @@ export class CallEngine {
     } catch {
       // Best-effort hang-up signaling.
     }
-    this.updateSnapshot({
-      ...this.snapshot,
-      phase: 'ended',
-      endReason: 'completed',
-      endedAtMs,
-    });
+    if (this.attempt === attempt) {
+      this.updateSnapshot({
+        ...this.snapshot,
+        phase: 'ended',
+        endReason: 'completed',
+        endedAtMs,
+      });
+    }
 
     if (conversationId && connectedAtMs !== null) {
       const durationMs = Math.max(1, endedAtMs - connectedAtMs);
@@ -900,6 +909,7 @@ export class CallEngine {
       currentKeyIndex: keyIndex,
       startedAtMs: nowMs,
     });
+    const attempt = this.attempt;
 
     try {
       await this.connectAdapter(
@@ -917,13 +927,7 @@ export class CallEngine {
       } catch {
         // Best-effort leave if LiveKit connect failed after StartCall/JoinCall succeeded.
       }
-      await this.teardownMedia();
-      this.updateSnapshot({
-        ...this.snapshot,
-        phase: 'ended',
-        endedAtMs: this.now(),
-        errorCode: code,
-      });
+      if (!(await this.failAttempt(attempt, code))) return;
       throw new Error(code);
     }
 
@@ -1181,8 +1185,17 @@ export class CallEngine {
     this.updateSnapshot({ ...this.snapshot, phase: 'ended', endReason: 'completed', endedAtMs });
   }
 
-  private isConnecting(callId: string): boolean {
-    return this.snapshot.callId === callId && this.snapshot.phase === 'connecting';
+  private isLiveIn(callId: string): boolean {
+    return this.snapshot.callId === callId && this.snapshot.phase !== 'idle' && this.snapshot.phase !== 'ended';
+  }
+
+  /** Ends a call that could not be connected. False, and nothing touched, when it was over already. */
+  private async failAttempt(attempt: number, code: CallErrorCode): Promise<boolean> {
+    if (this.attempt !== attempt) return false;
+    await this.teardownMedia();
+    if (this.attempt !== attempt) return false;
+    this.updateSnapshot({ ...this.snapshot, phase: 'ended', endedAtMs: this.now(), errorCode: code });
+    return true;
   }
 
   private async connectAdapter(
@@ -1192,7 +1205,9 @@ export class CallEngine {
     callType: CallMediaKind,
     keyIndex = 0,
   ): Promise<void> {
+    const attempt = this.attempt;
     await this.teardownMedia();
+    if (this.attempt !== attempt) throw new ConnectSupersededError();
     const adapter = this.createAdapter();
     this.adapter = adapter;
 
@@ -1304,6 +1319,7 @@ export class CallEngine {
   private async handleE2eeViolation(code: 'E2EE_REQUIRED'): Promise<void> {
     const callId = this.snapshot.callId;
     const isGroup = this.snapshot.callKind === 'group';
+    const attempt = this.attempt;
     this.stopHeartbeat();
     await this.teardownMedia();
     if (callId) {
@@ -1318,6 +1334,7 @@ export class CallEngine {
         // Best-effort cleanup after E2EE violation.
       }
     }
+    if (this.attempt !== attempt) return;
     this.updateSnapshot({
       ...this.snapshot,
       phase: 'ended',
@@ -1424,6 +1441,8 @@ export class CallEngine {
   }
 
   private updateSnapshot(next: CallSnapshot): void {
+    const isLive = (phase: CallSnapshot['phase']) => phase !== 'idle' && phase !== 'ended';
+    if (isLive(next.phase) !== isLive(this.snapshot.phase) || next.callId !== this.snapshot.callId) this.attempt += 1;
     this.snapshot = { ...next, localDeviceId: this.deviceId ?? null };
     const copy = this.getSnapshot();
     for (const listener of [...this.listeners]) {

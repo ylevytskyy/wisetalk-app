@@ -211,6 +211,99 @@ describe('CallEngine', () => {
     engine.dispose();
   });
 
+  describe('a call that was hung up while connecting', () => {
+    const invite = {
+      type: 'call.invite' as const,
+      callId: 'call-in-1',
+      conversationId: 'conv-1',
+      callerDeviceId: 'dev-alice',
+      callerAccountId: 'acc-alice',
+      callType: 'audio' as const,
+      roomName: 'r',
+      livekitUrl: 'ws://lk',
+      livekitToken: 't',
+      mlsEpoch: 5,
+      expiresAtMs: 50_000,
+    };
+    const setup = () => {
+      const realtime = createFakeRealtime();
+      const callsApi = createMockCallsApi();
+      const adapters: LiveKitAdapter[] = [];
+      const engine = new CallEngine({
+        callsApi,
+        realtime,
+        getAccessToken: async () => 'tok-bob',
+        exportCallKey: async () => ({ epoch: 5, keyBytes: new Uint8Array(32), keyHex: 'a'.repeat(64) }),
+        createAdapter: () => {
+          const adapter = createFakeAdapter();
+          adapters.push(adapter);
+          return adapter;
+        },
+      });
+      return { realtime, callsApi, adapters, engine };
+    };
+
+    it('does not touch the next call when its hang-up request returns late', async () => {
+      const { realtime, callsApi, adapters, engine } = setup();
+      const late: Array<() => void> = [];
+      vi.mocked(callsApi.endCall).mockImplementation(() => new Promise((resolve) => late.push(resolve)));
+      vi.mocked(callsApi.acceptCall).mockImplementation(() => new Promise(() => undefined));
+      realtime.emit(invite);
+      void engine.acceptCall();
+      await vi.waitFor(() => expect(callsApi.acceptCall).toHaveBeenCalled());
+      const ending = engine.endCall();
+      await vi.waitFor(() => expect(late).toHaveLength(1));
+      await engine.startCall('conv-2', 'audio');
+      const next = engine.getSnapshot();
+      late[0]!();
+      await ending;
+      expect(engine.getSnapshot()).toMatchObject({ phase: 'outgoing_ringing', callId: next.callId });
+      expect(adapters.at(-1)!.disconnect).not.toHaveBeenCalled();
+      engine.dispose();
+    });
+
+    it('does not touch the next call when its answer fails late', async () => {
+      const { realtime, callsApi, adapters, engine } = setup();
+      let fail: (err: Error) => void = () => undefined;
+      vi.mocked(callsApi.acceptCall).mockImplementation(() => new Promise((_, reject) => (fail = reject)));
+      realtime.emit(invite);
+      const accepting = engine.acceptCall();
+      await vi.waitFor(() => expect(callsApi.acceptCall).toHaveBeenCalled());
+      await engine.endCall();
+      await engine.startCall('conv-2', 'audio');
+      const next = engine.getSnapshot();
+      fail(new Error('late'));
+      await accepting;
+      expect(engine.getSnapshot()).toMatchObject({ phase: 'outgoing_ringing', callId: next.callId, errorCode: null });
+      expect(adapters.at(-1)!.disconnect).not.toHaveBeenCalled();
+      engine.dispose();
+    });
+
+    it('is declined instead of answered when the answer was not sent yet', async () => {
+      const realtime = createFakeRealtime();
+      const callsApi = createMockCallsApi();
+      let key: () => void = () => undefined;
+      const engine = new CallEngine({
+        callsApi,
+        realtime,
+        getAccessToken: async () => 'tok-bob',
+        exportCallKey: () =>
+          new Promise(
+            (resolve) => (key = () => resolve({ epoch: 5, keyBytes: new Uint8Array(32), keyHex: 'a'.repeat(64) })),
+          ),
+        createAdapter: () => createFakeAdapter(),
+      });
+      realtime.emit(invite);
+      const accepting = engine.acceptCall();
+      await engine.endCall();
+      key();
+      await accepting;
+      expect(callsApi.acceptCall).not.toHaveBeenCalled();
+      expect(callsApi.declineCall).toHaveBeenCalledWith('tok-bob', 'call-in-1');
+      engine.dispose();
+    });
+  });
+
   it('runs the full incoming call lifecycle (invite -> accept -> mute -> upgradeToVideo -> end) and emits completed event with positive durationMs', async () => {
     let clock = 10_000;
     const realtime = createFakeRealtime();

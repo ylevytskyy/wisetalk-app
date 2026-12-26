@@ -83,6 +83,8 @@ interface TrackedCall {
   mediaConnected: boolean;
   fulfilled: boolean;
   muted: boolean;
+  /** Pressed on the system screen before the app had taken the call. */
+  muteWanted?: boolean;
   closed: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
@@ -153,9 +155,9 @@ export function createVoipBridge(deps: VoipBridgeDeps): VoipBridge {
   };
 
   /** Stops the in-app ringing; a call that is already taken is left alone. */
-  const stopRinging = (call: TrackedCall, reason: 'completed' | 'cancelled' | 'missed') => {
+  const stopRinging = (call: TrackedCall, reason: 'completed' | 'cancelled' | 'missed', isOver = false) => {
     if (phaseOf(call.callId) !== 'incoming_ringing') return;
-    if (engine.getSnapshot().callKind === 'group') {
+    if (engine.getSnapshot().callKind === 'group' && !isOver) {
       // A group call goes on without us and can still be joined; declining it only stops the ringing.
       void engine.declineCall().catch(ignore);
       return;
@@ -163,14 +165,15 @@ export function createVoipBridge(deps: VoipBridgeDeps): VoipBridge {
     engine.receiveCallFrame({ type: 'call.ended', callId: call.callId, conversationId: call.conversationId, reason });
   };
 
-  const close = (call: TrackedCall, reason: SystemCallEndedReason) => {
+  const close = (call: TrackedCall, reason: SystemCallEndedReason, isOver = false) => {
     if (call.closed) return;
     forget(call);
     if (call.requestId !== undefined && !call.fulfilled) {
       void systemCalls.failIncomingCallConnected(call.id, call.requestId).catch(ignore);
     }
     void systemCalls.reportCallEnded(call.id, reason).catch(ignore);
-    stopRinging(call, reason === 'answeredElsewhere' ? 'completed' : reason === 'unanswered' ? 'missed' : 'cancelled');
+    const endReason = reason === 'answeredElsewhere' ? 'completed' : reason === 'unanswered' ? 'missed' : 'cancelled';
+    stopRinging(call, endReason, isOver);
   };
 
   const fulfil = async (call: TrackedCall) => {
@@ -195,7 +198,7 @@ export function createVoipBridge(deps: VoipBridgeDeps): VoipBridge {
     }
     if (call.closed || disposed) return false;
     if (state.state === 'ENDED') {
-      close(call, endedReasonForCall(state));
+      close(call, endedReasonForCall(state), true);
       return false;
     }
     if (state.kind !== 'group' && state.state === 'ACTIVE' && !isTakenHere(call.callId)) {
@@ -334,14 +337,26 @@ export function createVoipBridge(deps: VoipBridgeDeps): VoipBridge {
 
   const onMuted = async (event: { id: string; isMuted: boolean }) => {
     const call = calls.get(event.id);
-    if (!call || !isTakenHere(call.callId)) return;
+    if (!call) return;
     call.muted = event.isMuted;
+    if (!isTakenHere(call.callId)) {
+      call.muteWanted = event.isMuted;
+      return;
+    }
     if (engine.getSnapshot().muted !== event.isMuted) await engine.toggleMute();
   };
 
-  const onSnapshot = (snapshot: CallSnapshot) => {
+  const onSnapshot = (snapshot: CallSnapshot): void => {
     const call = byCallId(snapshot.callId);
     if (!call) return;
+    if (call.muteWanted !== undefined && isTakenHere(call.callId)) {
+      const wanted = call.muteWanted;
+      call.muteWanted = undefined;
+      if (snapshot.muted !== wanted) {
+        void engine.toggleMute().catch(ignore);
+        return onSnapshot({ ...snapshot, muted: wanted });
+      }
+    }
     if (snapshot.phase === 'connecting') {
       requestAnswer(call);
     } else if (snapshot.phase === 'active') {

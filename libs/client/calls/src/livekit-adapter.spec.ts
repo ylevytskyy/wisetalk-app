@@ -378,6 +378,58 @@ describe('LiveKitAdapter (native)', () => {
     expect(await connectWith(true, false)).toEqual(['own audio', 'connect', 'activate', 'microphone', 'own audio stopped']);
   });
 
+  it.each(['modules', 'key', 'e2ee', 'audio', 'room'])(
+    'does not start the microphone when the call is hung up while waiting for: %s',
+    async (step) => {
+      const { room } = createFakeNativeRoom();
+      let go: () => void = () => undefined;
+      let reached = false;
+      const waitAt = (name: string) => async () => {
+        if (name !== step) return;
+        reached = true;
+        await new Promise<void>((resolve) => (go = resolve));
+      };
+      room.setE2EEEnabled = vi.fn(waitAt('e2ee'));
+      room.connect = vi.fn(waitAt('room'));
+      const release = vi.fn();
+      const stopAudioSession = vi.fn(async () => undefined);
+      const adapter = createNativeLiveKitAdapter({
+        loadModules: async () => {
+          await waitAt('modules')();
+          return {
+            Room: function () {
+              return room;
+            } as unknown as new (options: Record<string, unknown>) => NativeRoomLike,
+            RNKeyProvider: function () {
+              return { setKey: waitAt('key') };
+            } as never,
+            RNE2EEManager: function () {
+              return {};
+            } as never,
+            registerGlobals: () => undefined,
+            AudioSession: { startAudioSession: waitAt('audio'), stopAudioSession } as never,
+            manageAudioSession: () => release,
+          };
+        },
+      });
+      const connecting = adapter.connect({
+        url: 'ws://127.0.0.1:4105',
+        token: 'jwt-native',
+        keyHex: 'd'.repeat(64),
+        callType: 'video',
+      });
+      await vi.waitFor(() => expect(reached).toBe(true));
+      await adapter.disconnect();
+      go();
+      await connecting;
+      expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+      expect(room.localParticipant.setCameraEnabled).not.toHaveBeenCalled();
+      if (step === 'room') expect(room.disconnect).toHaveBeenCalledTimes(2);
+      else expect(room.connect).not.toHaveBeenCalled();
+      if (step === 'audio') expect(stopAudioSession).toHaveBeenCalled();
+    },
+  );
+
   it('does not start the microphone when the user muted while the call was connecting', async () => {
     const { room } = createFakeNativeRoom();
     let muted = false;

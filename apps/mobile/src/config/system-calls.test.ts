@@ -298,6 +298,28 @@ describe('a connected call', () => {
   });
 });
 
+it('a mute pressed on the system screen before the app took the call is kept', async () => {
+  const t = start();
+  await t.push();
+  native.emit('onSetMutedAction', { id: 'os-1', isMuted: true });
+  await flush();
+  expect(t.engine.getSnapshot().muted).toBe(false);
+  native.emit('onCallAnswered', { id: 'os-1', requestId: 'req-1' });
+  await flush();
+  expect(t.engine.getSnapshot()).toMatchObject({ phase: 'active', muted: true });
+});
+
+it('a group call that is over loses its banner as well', async () => {
+  const t = start({ call: { kind: 'group', state: 'ACTIVE' } });
+  await t.push();
+  expect(Object.keys(t.engine.getSnapshot().activeGroupCalls)).toEqual(['conv-1']);
+  t.state.state = 'ENDED';
+  await jest.advanceTimersByTimeAsync(3_000);
+  await flush();
+  expect(t.engine.getSnapshot().phase).toBe('ended');
+  expect(t.engine.getSnapshot().activeGroupCalls).toEqual({});
+});
+
 it('an unanswered group call stops ringing but can still be joined from its banner', async () => {
   const t = start({ call: { kind: 'group', state: 'ACTIVE' } });
   await t.push();

@@ -146,6 +146,16 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
   let ownsAudioSession = false;
   let activeKeyIndex = 0;
 
+  /** Moves on with every connect and disconnect, so a connect that was hung up meanwhile knows to stop. */
+  let generation = 0;
+
+  const stopOwnAudioSession = async () => {
+    if (ownsAudioSession) await audioSession?.stopAudioSession?.();
+    ownsAudioSession = false;
+    releaseAudioSession?.();
+    releaseAudioSession = undefined;
+  };
+
   const startOwnAudioSession = async () => {
     ownsAudioSession = true;
     releaseAudioSession = manageAudioSession?.();
@@ -155,6 +165,7 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
   const triggerViolation = async () => {
     if (violationTriggered) return;
     violationTriggered = true;
+    generation += 1;
     const activeRoom = room;
     room = null;
     if (activeRoom) {
@@ -279,7 +290,18 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
   return {
     async connect(params: LiveKitConnectParams) {
       violationTriggered = false;
+      generation += 1;
+      const own = generation;
       const { kp, r } = await resolveNativeDeps();
+      if (own !== generation) return;
+      /** Hung up meanwhile: undo what started after the hang-up, and never reach the microphone. */
+      const isHungUp = async () => {
+        if (own === generation) return false;
+        unbindRoom(r);
+        await r.disconnect();
+        await stopOwnAudioSession();
+        return true;
+      };
       keyProvider = kp;
       room = r;
 
@@ -291,18 +313,24 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
         await kp.setKey(params.keyHex);
       }
 
+      if (await isHungUp()) return;
+
       bindRoom(r);
       await r.setE2EEEnabled(true);
+      if (await isHungUp()) return;
       const systemManagesAudio = params.systemCall?.managesAudio === true;
       if (!systemManagesAudio) await startOwnAudioSession();
+      if (await isHungUp()) return;
       await r.connect(params.url, params.token);
+      if (await isHungUp()) return;
       if (params.systemCall) {
         const activated = await params.systemCall.activate();
-        // Hung up meanwhile: the microphone must not start.
-        if (room !== r) return;
+        if (await isHungUp()) return;
         if (!activated && systemManagesAudio) await startOwnAudioSession();
+        if (await isHungUp()) return;
       }
       if (!params.isMuted?.()) await r.localParticipant.setMicrophoneEnabled(true);
+      if (await isHungUp()) return;
       cameraEnabled = params.callType === 'video';
       if (cameraEnabled) {
         await r.localParticipant.setCameraEnabled(true, {
@@ -315,16 +343,14 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
     },
 
     async disconnect() {
+      generation += 1;
       const r = room;
       room = null;
       if (r) {
         unbindRoom(r);
         await r.disconnect();
       }
-      if (ownsAudioSession) await audioSession?.stopAudioSession?.();
-      ownsAudioSession = false;
-      releaseAudioSession?.();
-      releaseAudioSession = undefined;
+      await stopOwnAudioSession();
       cameraEnabled = false;
     },
 
