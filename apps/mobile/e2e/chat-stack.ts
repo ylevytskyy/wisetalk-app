@@ -10,7 +10,7 @@ import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testconta
 import { RedpandaContainer, type StartedRedpandaContainer } from '@testcontainers/redpanda';
 import { ValkeyContainer, type StartedValkeyContainer } from '@testcontainers/valkey';
 
-// Full M4 chat stack: built web export + edge + realtime + svc-identity + svc-keys + svc-contacts + svc-messaging
+// Full M4 chat stack: built web export + edge + realtime + svc-identity + svc-keys + svc-contacts + svc-messaging + svc-groups
 // backed by Testcontainers Postgres, Valkey, and Redpanda (same images as infra/docker-compose.yml).
 const POSTGRES_IMAGE = 'postgres:18.6';
 const REDPANDA_IMAGE = 'redpandadata/redpanda:v26.2.3';
@@ -163,6 +163,8 @@ export async function startChatStack(): Promise<ChatStack> {
     join(ROOT, 'dist/apps/svc-contacts/provision.mjs'),
     join(ROOT, 'dist/apps/svc-messaging/main.mjs'),
     join(ROOT, 'dist/apps/svc-messaging/provision.mjs'),
+    join(ROOT, 'dist/apps/svc-groups/main.mjs'),
+    join(ROOT, 'dist/apps/svc-groups/provision.mjs'),
   ];
   for (const file of requiredFiles) {
     if (!existsSync(file)) {
@@ -217,7 +219,8 @@ export async function startChatStack(): Promise<ChatStack> {
     const sessionPublicKeys = JSON.stringify({ 'e2e-session': session.publicPem });
     const oprfServerKey = randomBytes(32).toString('hex');
 
-    const [identityPort, keysPort, contactsPort, messagingPort, realtimePort, edgePort] = await Promise.all([
+    const [identityPort, keysPort, contactsPort, messagingPort, groupsPort, realtimePort, edgePort] = await Promise.all([
+      freePort(),
       freePort(),
       freePort(),
       freePort(),
@@ -237,6 +240,7 @@ export async function startChatStack(): Promise<ChatStack> {
     const keysDbPassword = 'e2e-only-svc-keys-password';
     const contactsDbPassword = 'e2e-only-svc-contacts-password';
     const messagingDbPassword = 'e2e-only-svc-messaging-password';
+    const groupsDbPassword = 'e2e-only-svc-groups-password';
 
     provisionSchema('svc-identity', join(ROOT, 'dist/apps/svc-identity/provision.mjs'), {
       ADMIN_DATABASE_URL: adminUrl,
@@ -253,6 +257,10 @@ export async function startChatStack(): Promise<ChatStack> {
     provisionSchema('svc-messaging', join(ROOT, 'dist/apps/svc-messaging/provision.mjs'), {
       ADMIN_DATABASE_URL: adminUrl,
       SVC_MESSAGING_DB_PASSWORD: messagingDbPassword,
+    });
+    provisionSchema('svc-groups', join(ROOT, 'dist/apps/svc-groups/provision.mjs'), {
+      ADMIN_DATABASE_URL: adminUrl,
+      SVC_GROUPS_DB_PASSWORD: groupsDbPassword,
     });
 
     children.push(
@@ -322,10 +330,29 @@ export async function startChatStack(): Promise<ChatStack> {
       ),
     );
 
+    // The app asks svc-groups about every new conversation: without it a direct chat's Welcome waits unopened.
+    children.push(
+      spawnNode(
+        join(ROOT, 'dist/apps/svc-groups/main.mjs'),
+        {
+          SVC_GROUPS_DATABASE_URL: `postgres://svc_groups:${groupsDbPassword}@${pgHost}:${pgPort}/${pgDb}`,
+          GRPC_ADDRESS: `127.0.0.1:${groupsPort}`,
+          MESSAGING_GRPC_ADDRESS: `127.0.0.1:${messagingPort}`,
+          IDENTITY_GRPC_ADDRESS: `127.0.0.1:${identityPort}`,
+          INTERNAL_AUTH_PUBLIC_KEYS: internalKeys,
+          INTERNAL_AUTH_SIGNING_KEY: internal.privatePem,
+          INTERNAL_AUTH_KID: 'e2e-internal',
+          KAFKA_BROKERS: kafkaBrokers,
+        },
+        openLog('svc-groups'),
+      ),
+    );
+
     waitForGrpcHealth('svc-contacts', contactsPort);
     waitForGrpcHealth('svc-identity', identityPort);
     waitForGrpcHealth('svc-keys', keysPort);
     waitForGrpcHealth('svc-messaging', messagingPort);
+    waitForGrpcHealth('svc-groups', groupsPort);
 
     children.push(
       spawnNode(
@@ -355,6 +382,7 @@ export async function startChatStack(): Promise<ChatStack> {
           KEYS_GRPC_ADDRESS: `127.0.0.1:${keysPort}`,
           CONTACTS_GRPC_ADDRESS: `127.0.0.1:${contactsPort}`,
           MESSAGING_GRPC_ADDRESS: `127.0.0.1:${messagingPort}`,
+          GROUPS_GRPC_ADDRESS: `127.0.0.1:${groupsPort}`,
           REALTIME_URL: `http://127.0.0.1:${realtimePort}`,
           INTERNAL_AUTH_PUBLIC_KEYS: internalKeys,
           INTERNAL_AUTH_SIGNING_KEY: internal.privatePem,

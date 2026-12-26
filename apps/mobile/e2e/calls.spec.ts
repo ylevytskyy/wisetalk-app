@@ -25,6 +25,7 @@ const SERVICE_LOG_PATHS: readonly string[] = process.env['CALLS_E2E_SERVICE_LOGS
       'svc-keys.log',
       'svc-contacts.log',
       'svc-messaging.log',
+      'svc-groups.log',
       'svc-media.log',
       'svc-notifications.log',
       'svc-calls.log',
@@ -319,7 +320,7 @@ async function dumpSchemaText(schema: string): Promise<string> {
 }
 
 function assertLogsContainNone(forbidden: readonly string[]): void {
-  expect(SERVICE_LOG_PATHS.length).toBe(9);
+  expect(SERVICE_LOG_PATHS.length).toBe(10);
   for (const fullPath of SERVICE_LOG_PATHS) {
     expect(existsSync(fullPath), `service log exists: ${fullPath}`).toBe(true);
     const content = readFileSync(fullPath, 'utf8');
@@ -705,7 +706,7 @@ test('M6 E2EE 1:1 Calls: real-LiveKit video call + E2EE + controls + timeline, c
     await expect(bobCall).toBeHidden({ timeout: 10_000 });
 
     // =========================================================================
-    // SCENARIO 5: Zero-leak sweep across Postgres calls/notifications, pushes, and all 9 service logs
+    // SCENARIO 5: Zero-leak sweep across Postgres calls/notifications, pushes, and all 10 service logs
     // =========================================================================
     const forbiddenPlaintext = [
       PHONE_ALICE,

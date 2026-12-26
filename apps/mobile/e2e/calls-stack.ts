@@ -12,7 +12,7 @@ import { ValkeyContainer, type StartedValkeyContainer } from '@testcontainers/va
 import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
 
 // Full M6 calls stack: built web export + edge + realtime + svc-identity + svc-keys + svc-contacts
-// + svc-messaging + svc-media + svc-calls + svc-notifications (PUSH_PROVIDER=capture)
+// + svc-messaging + svc-groups + svc-media + svc-calls + svc-notifications (PUSH_PROVIDER=capture)
 // backed by 5 Testcontainers: Postgres, Valkey, Redpanda, SeaweedFS S3, and LiveKit.
 const POSTGRES_IMAGE = 'postgres:18.6';
 const REDPANDA_IMAGE = 'redpandadata/redpanda:v26.2.3';
@@ -67,7 +67,7 @@ export interface CallsStack {
   internalKid: string;
   /** Directory containing service logs. */
   artifactsDir: string;
-  /** Absolute paths to all 9 service logs. */
+  /** Absolute paths to all 10 service logs. */
   serviceLogPaths: readonly string[];
   stop(): Promise<void>;
 }
@@ -194,6 +194,8 @@ export async function startCallsStack(): Promise<CallsStack> {
     join(ROOT, 'dist/apps/svc-contacts/provision.mjs'),
     join(ROOT, 'dist/apps/svc-messaging/main.mjs'),
     join(ROOT, 'dist/apps/svc-messaging/provision.mjs'),
+    join(ROOT, 'dist/apps/svc-groups/main.mjs'),
+    join(ROOT, 'dist/apps/svc-groups/provision.mjs'),
     join(ROOT, 'dist/apps/svc-media/main.mjs'),
     join(ROOT, 'dist/apps/svc-media/provision.mjs'),
     join(ROOT, 'dist/apps/svc-calls/main.mjs'),
@@ -315,9 +317,11 @@ export async function startCallsStack(): Promise<CallsStack> {
       mediaPort,
       notificationsPort,
       callsPort,
+      groupsPort,
       realtimePort,
       edgePort,
     ] = await Promise.all([
+      freePort(),
       freePort(),
       freePort(),
       freePort(),
@@ -340,6 +344,7 @@ export async function startCallsStack(): Promise<CallsStack> {
     const keysDbPassword = 'e2e-only-svc-keys-password';
     const contactsDbPassword = 'e2e-only-svc-contacts-password';
     const messagingDbPassword = 'e2e-only-svc-messaging-password';
+    const groupsDbPassword = 'e2e-only-svc-groups-password';
     const mediaDbPassword = 'e2e-only-svc-media-password';
     const notificationsDbPassword = 'e2e-only-svc-notifications-password';
     const callsDbPassword = 'e2e-only-svc-calls-password';
@@ -359,6 +364,10 @@ export async function startCallsStack(): Promise<CallsStack> {
     provisionSchema('svc-messaging', join(ROOT, 'dist/apps/svc-messaging/provision.mjs'), {
       ADMIN_DATABASE_URL: adminUrl,
       SVC_MESSAGING_DB_PASSWORD: messagingDbPassword,
+    });
+    provisionSchema('svc-groups', join(ROOT, 'dist/apps/svc-groups/provision.mjs'), {
+      ADMIN_DATABASE_URL: adminUrl,
+      SVC_GROUPS_DB_PASSWORD: groupsDbPassword,
     });
     provisionSchema('svc-media', join(ROOT, 'dist/apps/svc-media/provision.mjs'), {
       ADMIN_DATABASE_URL: adminUrl,
@@ -454,10 +463,29 @@ export async function startCallsStack(): Promise<CallsStack> {
       ),
     );
 
+    // The app asks svc-groups about every new conversation: without it a direct chat's Welcome waits unopened.
+    children.push(
+      spawnNode(
+        join(ROOT, 'dist/apps/svc-groups/main.mjs'),
+        {
+          SVC_GROUPS_DATABASE_URL: `postgres://svc_groups:${groupsDbPassword}@${pgHost}:${pgPort}/${pgDb}`,
+          GRPC_ADDRESS: `127.0.0.1:${groupsPort}`,
+          MESSAGING_GRPC_ADDRESS: `127.0.0.1:${messagingPort}`,
+          IDENTITY_GRPC_ADDRESS: `127.0.0.1:${identityPort}`,
+          INTERNAL_AUTH_PUBLIC_KEYS: internalKeys,
+          INTERNAL_AUTH_SIGNING_KEY: internal.privatePem,
+          INTERNAL_AUTH_KID: INTERNAL_KID,
+          KAFKA_BROKERS: kafkaBrokers,
+        },
+        openLog('svc-groups'),
+      ),
+    );
+
     waitForGrpcHealth('svc-contacts', contactsPort);
     waitForGrpcHealth('svc-identity', identityPort);
     waitForGrpcHealth('svc-keys', keysPort);
     waitForGrpcHealth('svc-messaging', messagingPort);
+    waitForGrpcHealth('svc-groups', groupsPort);
     waitForGrpcHealth('svc-notifications', notificationsPort);
 
     children.push(
@@ -535,6 +563,7 @@ export async function startCallsStack(): Promise<CallsStack> {
           KEYS_GRPC_ADDRESS: `127.0.0.1:${keysPort}`,
           CONTACTS_GRPC_ADDRESS: `127.0.0.1:${contactsPort}`,
           MESSAGING_GRPC_ADDRESS: `127.0.0.1:${messagingPort}`,
+          GROUPS_GRPC_ADDRESS: `127.0.0.1:${groupsPort}`,
           MEDIA_GRPC_ADDRESS: `127.0.0.1:${mediaPort}`,
           CALLS_GRPC_ADDRESS: `127.0.0.1:${callsPort}`,
           NOTIFICATIONS_GRPC_ADDRESS: `127.0.0.1:${notificationsPort}`,
