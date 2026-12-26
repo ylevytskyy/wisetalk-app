@@ -27,6 +27,7 @@ import type {
   TypingDeliverFrame,
 } from '@wisetalk/client-realtime';
 import type {
+  BufferedEnvelope,
   CachedMediaEntry,
   StoredGroupSystemEvent,
   MediaCache,
@@ -59,8 +60,8 @@ import {
 import { reconcileConcurrentStart } from './reconcile';
 
 const DEFAULT_TYPING_TTL_MS = 5_000;
-const DEFAULT_WELCOME_RETRY_MS = 5_000;
-const MAX_WELCOME_RETRY_MS = 60_000;
+const DEFAULT_MAILBOX_RETRY_MS = 5_000;
+const MAX_MAILBOX_RETRY_MS = 60_000;
 const MAX_GROUP_RECEIPT_ACCOUNTS = 32;
 const MAX_GROUP_TYPING_DEVICES = 64;
 const DEFAULT_PRIVACY_SETTINGS: PrivacySettings = {
@@ -165,14 +166,28 @@ export interface ChatEngineOptions {
    * "cannot tell now": the Welcome then waits in the Mailbox and is never taken for a 1:1 chat.
    */
   isGroupConversation?: (conversationId: string) => Promise<boolean | undefined> | boolean | undefined;
-  /** First delay before asking again about a Welcome of unknown kind; doubles up to a minute. */
-  welcomeRetryMs?: number;
+  /** First delay before reading the Mailbox again for envelopes that could not be finished; doubles up to a minute. */
+  mailboxRetryMs?: number;
   /** Optional persistence for the own profile name. Without it the name only lives for this engine instance. */
   profileNameStore?: ProfileNameStore;
   /** Optional DI provider returning all active device IDs of this Account (for multi-device DM creation & own-device sync, M9). */
   getOwnDeviceIds?: () => Promise<string[]>;
   now?: () => number;
   generateId?: () => string;
+}
+
+/** The envelope itself could not be opened: time alone does not help, and its content was not seen. */
+class UnopenableEnvelopeError extends Error {
+  constructor(readonly reason: unknown) {
+    super(reason instanceof Error ? reason.message : String(reason));
+    this.name = 'UnopenableEnvelopeError';
+  }
+}
+
+/** The server answered and will answer the same again, unlike a network failure or an overloaded server. */
+function isRefusedForGood(err: unknown): boolean {
+  const status = (err as { status?: unknown } | undefined)?.status;
+  return typeof status === 'number' && status >= 400 && status < 500 && ![401, 408, 429].includes(status);
 }
 
 function isUnknownGroupError(err: unknown): boolean {
@@ -251,7 +266,7 @@ export class ChatEngine {
     removedSelf?: boolean;
   }) => Promise<void> | void;
   private readonly isGroupConversation?: (conversationId: string) => Promise<boolean | undefined> | boolean | undefined;
-  private readonly welcomeRetryMs: number;
+  private readonly mailboxRetryMs: number;
   private readonly getOwnDeviceIds?: () => Promise<string[]>;
   private readonly now: () => number;
   private readonly generateId: () => string;
@@ -269,6 +284,12 @@ export class ChatEngine {
    */
   private readonly trustedDeviceToAccount = new Map<string, string>();
   private readonly processedEnvelopeIds = new Set<string>();
+  /** What MLS gave for envelopes that are not finished yet: it opens each one only once. */
+  private readonly openedEnvelopes = new Map<string, unknown>();
+  /** Messages kept until their Welcome that could not be finished; they are no longer in the Mailbox. */
+  private unfinishedBuffered: { groupIdHex: string; senderDeviceId: string; item: BufferedEnvelope }[] = [];
+  /** Messages still to be re-sent into the group that won a concurrent start, by group id. */
+  private readonly unfinishedResends = new Map<string, StoredMessage[]>();
   /**
    * Conversations whose Welcome waits in the Mailbox because its kind is unknown. Their later envelopes wait too:
    * a Commit processed before the Welcome would be lost.
@@ -276,8 +297,8 @@ export class ChatEngine {
   private readonly heldConversationIds = new Set<string>();
   /** Held conversations whose Welcome the running drain has not opened yet; held again if the drain fails. */
   private readonly unreachedHeldIds = new Set<string>();
-  private welcomeRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  private welcomeRetryCount = 0;
+  private mailboxRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private mailboxRetryCount = 0;
   private readonly typingByConversation = new Map<string, boolean>();
   private readonly typingSendersByConversation = new Map<string, Map<string, number>>();
   private readonly typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -336,7 +357,7 @@ export class ChatEngine {
     this.onGroupSystemEventReceived = options.onGroupSystemEventReceived;
     this.onMlsEpochAdvanced = options.onMlsEpochAdvanced;
     this.isGroupConversation = options.isGroupConversation;
-    this.welcomeRetryMs = options.welcomeRetryMs ?? DEFAULT_WELCOME_RETRY_MS;
+    this.mailboxRetryMs = options.mailboxRetryMs ?? DEFAULT_MAILBOX_RETRY_MS;
     this.getOwnDeviceIds = options.getOwnDeviceIds;
     this.now = options.now ?? Date.now;
     this.generateId = options.generateId ?? defaultGenerateId;
@@ -393,9 +414,9 @@ export class ChatEngine {
 
   stop(): void {
     this.started = false;
-    clearTimeout(this.welcomeRetryTimer);
-    this.welcomeRetryTimer = undefined;
-    this.welcomeRetryCount = 0;
+    clearTimeout(this.mailboxRetryTimer);
+    this.mailboxRetryTimer = undefined;
+    this.mailboxRetryCount = 0;
     for (const timer of this.typingTimers.values()) {
       clearTimeout(timer);
     }
@@ -1281,20 +1302,24 @@ export class ChatEngine {
 
   private async drainMailboxInternal(): Promise<void> {
     this.unreachedHeldIds.clear();
+    let allFinished: boolean;
     try {
-      await this.drainMailboxPages();
+      const bufferedFinished = await this.finishBuffered(this.unfinishedBuffered.splice(0));
+      allFinished = (await this.drainMailboxPages()) && bufferedFinished;
     } catch (err) {
       for (const id of this.unreachedHeldIds) this.heldConversationIds.add(id);
-      if (this.heldConversationIds.size > 0) this.scheduleWelcomeRetry();
+      this.scheduleMailboxRetry();
       throw err;
     }
-    if (this.heldConversationIds.size === 0) this.welcomeRetryCount = 0;
+    if (!allFinished) this.scheduleMailboxRetry();
+    else if (this.heldConversationIds.size === 0) this.mailboxRetryCount = 0;
   }
 
-  private async drainMailboxPages(): Promise<void> {
+  /** Resolves to false when an envelope was left for a retry. Rejects only when the Mailbox itself cannot be read. */
+  private async drainMailboxPages(): Promise<boolean> {
     let afterSeq = 0;
     let hasMore = true;
-    const toAck: string[] = [];
+    let allFinished = true;
 
     while (hasMore) {
       const token = await this.getAccessToken();
@@ -1304,29 +1329,49 @@ export class ChatEngine {
         for (const id of this.heldConversationIds) this.unreachedHeldIds.add(id);
         this.heldConversationIds.clear();
       }
+      const toAck: string[] = [];
       for (const envelope of page.envelopes) {
         afterSeq = Math.max(afterSeq, envelope.seq);
-        const handled = await this.processEnvelope(envelope);
-        if (handled) {
-          toAck.push(envelope.envelopeId);
+        try {
+          if (await this.processEnvelope(envelope)) toAck.push(envelope.envelopeId);
+        } catch (err) {
+          // It stays in the Mailbox and never holds back the envelopes after it.
+          if (!(err instanceof UnopenableEnvelopeError)) allFinished = false;
         }
+      }
+      if (toAck.length > 0) {
+        await this.messagingApi.ackMailbox(await this.getAccessToken(), toAck);
       }
       hasMore = page.hasMore && page.envelopes.length > 0;
     }
-
-    if (toAck.length > 0) {
-      const token = await this.getAccessToken();
-      await this.messagingApi.ackMailbox(token, toAck);
-    }
+    return allFinished;
   }
 
-  /** Nothing else drains the Mailbox while the socket stays open, so a held Welcome needs its own retry. */
-  private scheduleWelcomeRetry(): void {
-    if (!this.started || this.welcomeRetryTimer !== undefined) return;
-    const delayMs = Math.min(this.welcomeRetryMs * 2 ** this.welcomeRetryCount, MAX_WELCOME_RETRY_MS);
-    this.welcomeRetryCount += 1;
-    this.welcomeRetryTimer = setTimeout(() => {
-      this.welcomeRetryTimer = undefined;
+  /** MLS opens an envelope only once, so a retry gets the first result instead of opening it again. */
+  private async openOnce<T>(envelopeId: string, open: () => Promise<T>): Promise<T> {
+    if (this.openedEnvelopes.has(envelopeId)) return this.openedEnvelopes.get(envelopeId) as T;
+    let opened: T;
+    try {
+      opened = await open();
+    } catch (err) {
+      throw isUnknownGroupError(err) ? err : new UnopenableEnvelopeError(err);
+    }
+    this.openedEnvelopes.set(envelopeId, opened);
+    return opened;
+  }
+
+  private markProcessed(envelopeId: string): void {
+    this.processedEnvelopeIds.add(envelopeId);
+    this.openedEnvelopes.delete(envelopeId);
+  }
+
+  /** Nothing else drains the Mailbox while the socket stays open, so what was left in it needs its own retry. */
+  private scheduleMailboxRetry(): void {
+    if (!this.started || this.mailboxRetryTimer !== undefined) return;
+    const delayMs = Math.min(this.mailboxRetryMs * 2 ** this.mailboxRetryCount, MAX_MAILBOX_RETRY_MS);
+    this.mailboxRetryCount += 1;
+    this.mailboxRetryTimer = setTimeout(() => {
+      this.mailboxRetryTimer = undefined;
       // A failed drain schedules the next try itself.
       this.drainMailbox().catch(() => undefined);
     }, delayMs);
@@ -1343,7 +1388,13 @@ export class ChatEngine {
   }
 
   private async handleIncomingEnvelope(frame: EnvelopeDeliverFrame, source: 'ws'): Promise<void> {
-    const handled = await this.processEnvelope(frame);
+    let handled: boolean;
+    try {
+      handled = await this.processEnvelope(frame);
+    } catch (err) {
+      if (!(err instanceof UnopenableEnvelopeError)) this.scheduleMailboxRetry();
+      return;
+    }
     if (!handled) return;
     if (source === 'ws') {
       const sent = this.realtime.ackEnvelopes([frame.envelopeId]);
@@ -1369,28 +1420,28 @@ export class ChatEngine {
       const isGroup = await this.askIsGroup(envelope.conversationId);
       if (isGroup === undefined && this.isGroupConversation !== undefined) {
         this.heldConversationIds.add(envelope.conversationId);
-        this.scheduleWelcomeRetry();
+        this.scheduleMailboxRetry();
         return false;
       }
       const joinedGroupId = await this.processWelcome(envelope, rawBytes, isGroup);
       await this.shareProfileName(this.resolveConversation(joinedGroupId));
-      this.processedEnvelopeIds.add(envelope.envelopeId);
+      this.markProcessed(envelope.envelopeId);
       return true;
     }
 
     if (envelope.kind === 'application') {
       await this.processApplicationEnvelope(envelope.conversationId, envelope.senderDeviceId, envelope.envelopeId, rawBytes, envelope.createdAtMs);
-      this.processedEnvelopeIds.add(envelope.envelopeId);
+      this.markProcessed(envelope.envelopeId);
       return true;
     }
 
     if (envelope.kind === 'commit') {
       await this.processCommitEnvelope(envelope, rawBytes);
-      this.processedEnvelopeIds.add(envelope.envelopeId);
+      this.markProcessed(envelope.envelopeId);
       return true;
     }
 
-    this.processedEnvelopeIds.add(envelope.envelopeId);
+    this.markProcessed(envelope.envelopeId);
     return true;
   }
 
@@ -1402,7 +1453,7 @@ export class ChatEngine {
     const groupIdHex = envelope.conversationId;
     let result: ProcessedCommit;
     try {
-      result = await this.crypto.processCommit(hexToBytes(groupIdHex), commitBytes);
+      result = await this.openOnce(envelope.envelopeId, () => this.crypto.processCommit!(hexToBytes(groupIdHex), commitBytes));
     } catch (err) {
       if (isUnknownGroupError(err)) {
         return;
@@ -1441,11 +1492,15 @@ export class ChatEngine {
     welcomeBytes: Uint8Array,
     envelopeIsGroup: boolean | undefined,
   ): Promise<string> {
-    const joined = await this.crypto.joinFromWelcome(welcomeBytes);
+    const joined = await this.openOnce(envelope.envelopeId, () => this.crypto.joinFromWelcome(welcomeBytes));
     this.unreachedHeldIds.delete(envelope.conversationId);
     await this.persistMlsState();
 
     const incomingGroupId = bytesToHex(joined.groupId);
+    if (this.unfinishedResends.has(incomingGroupId)) {
+      await this.finishResends(incomingGroupId);
+      return incomingGroupId;
+    }
     const existingById = this.conversations.get(incomingGroupId);
     const mlsMembers =
       this.isGroupConversation === undefined && this.crypto.listGroupMembers !== undefined
@@ -1561,7 +1616,8 @@ export class ChatEngine {
         };
         await this.saveConversation(updatedConv);
         await this.drainPreWelcomeBuffer(incomingGroupId, envelope.senderDeviceId);
-        await this.resendMessagesIntoGroup(updatedConv, plan.messagesToResend);
+        this.unfinishedResends.set(incomingGroupId, [...plan.messagesToResend]);
+        await this.finishResends(incomingGroupId);
       } else {
         await this.drainPreWelcomeBuffer(incomingGroupId, envelope.senderDeviceId);
       }
@@ -1592,63 +1648,83 @@ export class ChatEngine {
 
   private async drainPreWelcomeBuffer(groupIdHex: string, fallbackSenderDeviceId: string): Promise<void> {
     const buffered = await this.messageStore.drainPreWelcome(groupIdHex);
-    for (const item of buffered) {
-      await this.processApplicationEnvelope(
-        groupIdHex,
-        fallbackSenderDeviceId,
-        item.envelopeId,
-        item.ciphertext,
-        item.receivedAt,
-      );
-    }
+    const finished = await this.finishBuffered(
+      buffered.map((item) => ({ groupIdHex, senderDeviceId: fallbackSenderDeviceId, item })),
+    );
+    if (!finished) this.scheduleMailboxRetry();
   }
 
-  private async resendMessagesIntoGroup(conv: StoredConversation, messages: readonly StoredMessage[]): Promise<void> {
-    for (const msg of messages) {
-      const payload: TextPayload | MediaPayload =
-        msg.media !== undefined
-          ? {
-              type: 'media',
-              messageId: msg.messageId,
-              media: {
-                mediaKind: msg.media.mediaKind,
-                blobId: msg.media.blobId,
-                blobKeyBase64: msg.media.blobKeyBase64,
-                saltBase64: msg.media.saltBase64,
-                ciphertextSha256Hex: msg.media.ciphertextSha256Hex,
-                ciphertextSize: msg.media.ciphertextSize,
-                chunkSize: msg.media.chunkSize,
-                mimeType: msg.media.mimeType,
-                fileName: msg.media.fileName,
-                byteSize: msg.media.byteSize,
-                ...(msg.media.width !== undefined ? { width: msg.media.width } : {}),
-                ...(msg.media.height !== undefined ? { height: msg.media.height } : {}),
-                ...(msg.media.durationMs !== undefined ? { durationMs: msg.media.durationMs } : {}),
-                ...(msg.media.waveform !== undefined ? { waveform: msg.media.waveform } : {}),
-                ...(msg.media.thumbnailBase64 !== undefined ? { thumbnailBase64: msg.media.thumbnailBase64 } : {}),
-              },
-              ...(msg.body.length > 0 ? { caption: msg.body } : {}),
-              sentAt: msg.sentAt,
-              senderAccountId: this.accountId,
-            }
-          : {
-              type: 'text',
-              messageId: msg.messageId,
-              body: msg.body,
-              sentAt: msg.sentAt,
-              senderAccountId: this.accountId,
-            };
-      const encrypted = await this.crypto.encryptMessage(hexToBytes(conv.groupId), encodeChatPayload(payload));
-      await this.persistMlsState();
-
-      const token = await this.getAccessToken();
-      await this.messagingApi.sendMessageEnvelope(token, conv.groupId, {
-        envelopeId: this.generateId(),
-        payload: toBase64(encrypted.ciphertext),
-        kind: 'application',
-      });
-      await this.updateReceiptInternal(conv.conversationId, msg.messageId, 'sent');
+  /** Resolves to false when an item was kept for a retry. An item that cannot be opened is dropped. */
+  private async finishBuffered(entries: typeof this.unfinishedBuffered): Promise<boolean> {
+    let allFinished = true;
+    for (const entry of entries) {
+      const { groupIdHex, senderDeviceId, item } = entry;
+      try {
+        await this.processApplicationEnvelope(groupIdHex, senderDeviceId, item.envelopeId, item.ciphertext, item.receivedAt);
+        this.markProcessed(item.envelopeId);
+      } catch (err) {
+        if (err instanceof UnopenableEnvelopeError) continue;
+        this.unfinishedBuffered.push(entry);
+        allFinished = false;
+      }
     }
+    return allFinished;
+  }
+
+  private async finishResends(groupIdHex: string): Promise<void> {
+    const conv = this.resolveConversation(groupIdHex);
+    const messages = this.unfinishedResends.get(groupIdHex) ?? [];
+    while (conv !== undefined && messages.length > 0) {
+      await this.resendMessageIntoGroup(conv, messages[0]!);
+      messages.shift();
+    }
+    this.unfinishedResends.delete(groupIdHex);
+  }
+
+  private async resendMessageIntoGroup(conv: StoredConversation, msg: StoredMessage): Promise<void> {
+    const payload: TextPayload | MediaPayload =
+      msg.media !== undefined
+        ? {
+            type: 'media',
+            messageId: msg.messageId,
+            media: {
+              mediaKind: msg.media.mediaKind,
+              blobId: msg.media.blobId,
+              blobKeyBase64: msg.media.blobKeyBase64,
+              saltBase64: msg.media.saltBase64,
+              ciphertextSha256Hex: msg.media.ciphertextSha256Hex,
+              ciphertextSize: msg.media.ciphertextSize,
+              chunkSize: msg.media.chunkSize,
+              mimeType: msg.media.mimeType,
+              fileName: msg.media.fileName,
+              byteSize: msg.media.byteSize,
+              ...(msg.media.width !== undefined ? { width: msg.media.width } : {}),
+              ...(msg.media.height !== undefined ? { height: msg.media.height } : {}),
+              ...(msg.media.durationMs !== undefined ? { durationMs: msg.media.durationMs } : {}),
+              ...(msg.media.waveform !== undefined ? { waveform: msg.media.waveform } : {}),
+              ...(msg.media.thumbnailBase64 !== undefined ? { thumbnailBase64: msg.media.thumbnailBase64 } : {}),
+            },
+            ...(msg.body.length > 0 ? { caption: msg.body } : {}),
+            sentAt: msg.sentAt,
+            senderAccountId: this.accountId,
+          }
+        : {
+            type: 'text',
+            messageId: msg.messageId,
+            body: msg.body,
+            sentAt: msg.sentAt,
+            senderAccountId: this.accountId,
+          };
+    const encrypted = await this.crypto.encryptMessage(hexToBytes(conv.groupId), encodeChatPayload(payload));
+    await this.persistMlsState();
+
+    const token = await this.getAccessToken();
+    await this.messagingApi.sendMessageEnvelope(token, conv.groupId, {
+      envelopeId: this.generateId(),
+      payload: toBase64(encrypted.ciphertext),
+      kind: 'application',
+    });
+    await this.updateReceiptInternal(conv.conversationId, msg.messageId, 'sent');
   }
 
   private async processApplicationEnvelope(
@@ -1658,9 +1734,15 @@ export class ChatEngine {
     ciphertext: Uint8Array,
     receivedAt: number,
   ): Promise<void> {
+    const saved = this.findSavedByEnvelope(groupIdHex, senderDeviceId, envelopeId);
+    if (saved !== undefined) {
+      await this.sendDeliveredReceipt(saved);
+      return;
+    }
+
     let decrypted: DecryptedMessage;
     try {
-      decrypted = await this.crypto.decryptMessage(hexToBytes(groupIdHex), ciphertext);
+      decrypted = await this.openOnce(envelopeId, () => this.crypto.decryptMessage(hexToBytes(groupIdHex), ciphertext));
     } catch (err) {
       if (isUnknownGroupError(err)) {
         await this.messageStore.bufferPreWelcome(groupIdHex, {
@@ -1675,7 +1757,37 @@ export class ChatEngine {
       throw err;
     }
 
+    await this.handleDecryptedMessage(groupIdHex, senderDeviceId, envelopeId, decrypted, receivedAt);
+    // Saved after the message: if the app dies in between, the envelope can still be decrypted again.
     await this.persistMlsState();
+  }
+
+  /** The message this envelope already brought, when only what follows saving it was left unfinished. */
+  private findSavedByEnvelope(groupIdHex: string, senderDeviceId: string, envelopeId: string): StoredMessage | undefined {
+    const conversationId = this.groupIdToConversationId.get(groupIdHex) ?? groupIdHex;
+    return this.messagesByConversation
+      .get(conversationId)
+      ?.find((m) => m.envelopeId === envelopeId && m.senderDeviceId === senderDeviceId);
+  }
+
+  /** Only other people's messages get a receipt, and one the server refuses for good is not worth a retry. */
+  private async sendDeliveredReceipt(message: StoredMessage): Promise<void> {
+    const conv = this.conversations.get(message.conversationId);
+    if (conv === undefined || message.isOutgoing || message.systemEvent !== undefined || message.callEvent !== undefined) return;
+    try {
+      await this.sendReceiptEnvelope(conv, 'delivered', [message.messageId]);
+    } catch (err) {
+      if (!isRefusedForGood(err)) throw err;
+    }
+  }
+
+  private async handleDecryptedMessage(
+    groupIdHex: string,
+    senderDeviceId: string,
+    envelopeId: string,
+    decrypted: DecryptedMessage,
+    receivedAt: number,
+  ): Promise<void> {
     const payload = decodeChatPayload(decrypted.plaintext);
     if (payload === null) return;
 
@@ -1751,10 +1863,7 @@ export class ChatEngine {
       };
       await this.saveConversation(updatedConv);
 
-      // Delivered receipts are sent only for messages from peers, never for own sibling device echoes.
-      if (!isOwnEcho) {
-        await this.sendReceiptEnvelope(updatedConv, 'delivered', [payload.messageId]);
-      }
+      await this.sendDeliveredReceipt(stored);
       return;
     }
 
@@ -1816,14 +1925,11 @@ export class ChatEngine {
       };
       await this.saveConversation(updatedConv);
 
-      if (!isOwnEcho) {
-        await this.sendReceiptEnvelope(updatedConv, 'delivered', [payload.messageId]);
-      }
-
       // Kick off smart auto-download in the background (non-blocking).
       if (shouldAutoDownload(payload.media) && this.downloadManager !== undefined && this.mediaCache !== undefined) {
         void this.downloadMedia(payload.messageId).catch(() => undefined);
       }
+      await this.sendDeliveredReceipt(stored);
       return;
     }
 

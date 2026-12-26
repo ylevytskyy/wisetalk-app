@@ -640,7 +640,12 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
 
   async function setupPair(
     backend: InMemoryBackend,
-    opts?: { typingTtlMs?: number; welcomeRetryMs?: number; isGroupConversation?: () => Promise<boolean | undefined> },
+    opts?: {
+      typingTtlMs?: number;
+      mailboxRetryMs?: number;
+      isGroupConversation?: () => Promise<boolean | undefined>;
+      onGroupCommitProcessed?: () => Promise<void>;
+    },
   ) {
     const aliceWasm = await createRealWasmDevice();
     const bobWasm = await createRealWasmDevice();
@@ -652,6 +657,9 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
 
     const aliceStore = createMemoryMessageStore();
     const bobStore = createMemoryMessageStore();
+    // Two messages never share a millisecond, so their order does not depend on their random ids.
+    let lastNow = 0;
+    const now = () => (lastNow = Math.max(lastNow + 1, Date.now()));
 
     const alice = new ChatEngine({
       accountId: 'acc-alice',
@@ -662,19 +670,27 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       mlsStateStore: createMemoryMlsStateStore(),
       crypto: aliceWasm.crypto,
       typingTtlMs: opts?.typingTtlMs,
+      now,
     });
-    const bob = new ChatEngine({
-      accountId: 'acc-bob',
-      deviceId: 'dev-bob',
-      getAccessToken: async () => 'jwt-bob',
-      ...bobApis,
-      messageStore: bobStore,
-      mlsStateStore: createMemoryMlsStateStore(),
-      crypto: bobWasm.crypto,
-      ...opts,
-    });
-    enginesToStop.push(alice, bob);
-    return { alice, bob, aliceStore, bobStore };
+    const bobMlsStateStore = createMemoryMlsStateStore();
+    const createBob = () => {
+      const engine = new ChatEngine({
+        accountId: 'acc-bob',
+        deviceId: 'dev-bob',
+        getAccessToken: async () => 'jwt-bob',
+        ...bobApis,
+        messageStore: bobStore,
+        mlsStateStore: bobMlsStateStore,
+        crypto: bobWasm.crypto,
+        now,
+        ...opts,
+      });
+      enginesToStop.push(engine);
+      return engine;
+    };
+    const bob = createBob();
+    enginesToStop.push(alice);
+    return { alice, bob, aliceStore, bobStore, bobApis, bobMlsStateStore, createBob };
   }
 
   it('delivers online & offline messages in order, sends Delivered/Read receipts respecting privacy toggle, and acks Mailbox to 0', async () => {
@@ -804,7 +820,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
 
   describe('a Welcome whose kind the server cannot tell yet', () => {
     /** Bob has an undelivered direct message to Alice; Alice then adds Bob and Carol to a group and writes there. */
-    async function setupInvitedWhileLookupFails(opts?: { welcomeRetryMs?: number }) {
+    async function setupInvitedWhileLookupFails(opts?: { mailboxRetryMs?: number }) {
       const backend = new InMemoryBackend();
       const aliceWasm = await createRealWasmDevice();
       const bobWasm = await createRealWasmDevice();
@@ -880,7 +896,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       ['is unknown', async () => undefined],
       ['fails', async () => Promise.reject(new Error('network down'))],
     ])('sends no direct message into the group when the lookup %s, and opens the group in order later', async (_name, answer) => {
-      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 60_000 });
+      const t = await setupInvitedWhileLookupFails({ mailboxRetryMs: 60_000 });
       t.lookup.answer = answer;
       await t.inviteBob();
       await t.bob.drainMailbox();
@@ -906,7 +922,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
     });
 
     it('asks again by itself until the server answers, while other chats keep working', async () => {
-      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 20 });
+      const t = await setupInvitedWhileLookupFails({ mailboxRetryMs: 20 });
       let asked = 0;
       t.lookup.answer = async () => {
         asked += 1;
@@ -921,14 +937,14 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       expect(t.backend.getMailboxCount('dev-bob')).toBe(0);
     });
 
-    it('keeps holding the group when reading the mailbox stops at another envelope', async () => {
-      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 60_000 });
+    it('keeps holding the group when another envelope cannot be opened', async () => {
+      const t = await setupInvitedWhileLookupFails({ mailboxRetryMs: 60_000 });
       await t.inviteBob();
       await t.bob.drainMailbox();
       const waiting = t.backend.mailboxes.get('dev-bob')!;
       const broken = { ...waiting[0]!, envelopeId: 'broken', conversationId: t.dm.groupId, kind: 'application' as const, payload: 'AAAA', seq: 0.5 };
       t.backend.mailboxes.set('dev-bob', [broken, ...waiting]);
-      await expect(t.bob.drainMailbox()).rejects.toThrow();
+      await t.bob.drainMailbox();
       await t.aliceRotatesKeys();
       await t.aliceWritesInGroup('After the key rotation');
 
@@ -939,8 +955,8 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       expect((t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).map((m) => m.body)).toEqual(['After the key rotation']);
     });
 
-    it('shows new messages of an opened group even when reading the mailbox stops after its Welcome', async () => {
-      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 60_000 });
+    it('shows new messages of an opened group even when a receipt after its Welcome cannot be sent', async () => {
+      const t = await setupInvitedWhileLookupFails({ mailboxRetryMs: 60_000 });
       await t.inviteBob();
       await t.aliceWritesInGroup('Waited');
       await t.bob.drainMailbox();
@@ -948,7 +964,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
 
       t.lookup.answer = async () => true;
       vi.spyOn(t.bobApis.messagingApi, 'sendMessageEnvelope').mockRejectedValueOnce(new Error('network down'));
-      await expect(t.bob.drainMailbox()).rejects.toThrow('network down');
+      await t.bob.drainMailbox();
 
       await t.aliceWritesInGroup('Live');
       await waitFor(() => (t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).some((m) => m.body === 'Live'));
@@ -957,7 +973,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
     it('opens a held direct chat as a direct chat with its messages in order once the server answers', async () => {
       const backend = new InMemoryBackend();
       let answer: boolean | undefined;
-      const { alice, bob } = await setupPair(backend, { isGroupConversation: async () => answer, welcomeRetryMs: 60_000 });
+      const { alice, bob } = await setupPair(backend, { isGroupConversation: async () => answer, mailboxRetryMs: 60_000 });
       await alice.start();
       await bob.start();
       await waitFor(() => bob.getSnapshot().connectionState === 'connected');
@@ -978,7 +994,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
     });
 
     it('stops asking once the engine is stopped', async () => {
-      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 20 });
+      const t = await setupInvitedWhileLookupFails({ mailboxRetryMs: 20 });
       const answer = vi.fn(async () => undefined);
       t.lookup.answer = answer;
       await t.inviteBob();
@@ -988,6 +1004,223 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       const asked = answer.mock.calls.length;
       await new Promise((r) => setTimeout(r, 150));
       expect(answer).toHaveBeenCalledTimes(asked);
+    });
+  });
+
+  describe('an offline envelope that cannot be finished', () => {
+    /** Bob knows the chat, goes offline, and Alice writes three messages. */
+    async function setupOffline(opts?: Parameters<typeof setupPair>[1]) {
+      const backend = new InMemoryBackend();
+      const pair = await setupPair(backend, { mailboxRetryMs: 60_000, ...opts });
+      const { alice, bob } = pair;
+      await alice.start();
+      await bob.start();
+      await waitFor(() => bob.getSnapshot().connectionState === 'connected');
+      const conv = await alice.startOrGetConversation('acc-bob', 'dev-bob');
+      await alice.sendText(conv.conversationId, 'Zero');
+      await waitFor(
+        () =>
+          alice.getSnapshot().messagesByConversation[conv.conversationId]?.[0]?.receiptStatus === 'delivered' &&
+          backend.getMailboxCount('dev-bob') === 0,
+      );
+      bob.stop();
+      for (const body of ['One', 'Two', 'Three']) await alice.sendText(conv.conversationId, body);
+      const shownTo = (engine: ChatEngine) =>
+        (engine.getSnapshot().messagesByConversation[conv.conversationId] ?? []).map((m) => m.body);
+      const aliceSees = () =>
+        (alice.getSnapshot().messagesByConversation[conv.conversationId] ?? []).map((m) => m.receiptStatus);
+      return { ...pair, backend, conv, shownTo, aliceSees, send: vi.spyOn(pair.bobApis.messagingApi, 'sendMessageEnvelope') };
+    }
+
+    it('shows the messages after it when a receipt cannot be sent, and sends the receipt later by itself', async () => {
+      const t = await setupOffline({ mailboxRetryMs: 20 });
+      t.send.mockRejectedValueOnce(new Error('network down'));
+      await t.bob.start();
+
+      expect(t.shownTo(t.bob)).toEqual(['Zero', 'One', 'Two', 'Three']);
+      await waitFor(() => t.backend.getMailboxCount('dev-bob') === 0);
+      await waitFor(() => t.aliceSees().every((status) => status === 'delivered'));
+      expect(t.bob.getSnapshot().conversations[0]?.unreadCount).toBe(4);
+    });
+
+    it('finishes after an app restart without decrypting the saved message again', async () => {
+      const t = await setupOffline();
+      t.send.mockRejectedValue(new Error('network down'));
+      await t.bob.start().catch(() => undefined);
+      t.bob.stop();
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(3);
+
+      t.send.mockRestore();
+      const restarted = t.createBob();
+      await restarted.start();
+      expect(t.shownTo(restarted)).toEqual(['Zero', 'One', 'Two', 'Three']);
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(0);
+      await waitFor(() => t.aliceSees().every((status) => status === 'delivered'));
+    });
+
+    it('leaves an undecryptable envelope on the server and handles the others', async () => {
+      const t = await setupOffline();
+      const waiting = t.backend.mailboxes.get('dev-bob')!;
+      t.backend.mailboxes.set('dev-bob', [{ ...waiting[0]!, envelopeId: 'broken', payload: 'AAAA', seq: 0.5 }, ...waiting]);
+      await t.bob.start();
+
+      expect(t.shownTo(t.bob)).toEqual(['Zero', 'One', 'Two', 'Three']);
+      expect(t.backend.mailboxes.get('dev-bob')!.map((e) => e.envelopeId)).toEqual(['broken']);
+    });
+
+    it('does not wait for a receipt the server refuses for good', async () => {
+      const t = await setupOffline();
+      t.send.mockRejectedValue(Object.assign(new Error('NOT_A_MEMBER'), { status: 403 }));
+      await t.bob.start();
+
+      expect(t.shownTo(t.bob)).toEqual(['Zero', 'One', 'Two', 'Three']);
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(0);
+    });
+
+    it('saves the message before the key that opened it is gone from disk', async () => {
+      const t = await setupOffline();
+      const savedAtFirstPersist: string[][] = [];
+      const save = t.bobMlsStateStore.save.bind(t.bobMlsStateStore);
+      t.bobMlsStateStore.save = async (state) => {
+        savedAtFirstPersist.push((await t.bobStore.listMessages(t.conv.conversationId)).map((m) => m.body));
+        await save(state);
+      };
+      await t.bob.start();
+      expect(savedAtFirstPersist[0]).toEqual(['Zero', 'One']);
+    });
+
+    it('acknowledges what it has read when the next page cannot be fetched', async () => {
+      const t = await setupOffline();
+      const api = t.bobApis.messagingApi;
+      const fetchAll = api.fetchMailbox.bind(api);
+      let calls = 0;
+      vi.spyOn(api, 'fetchMailbox').mockImplementation(async (token, opts) => {
+        calls += 1;
+        if (calls === 2) throw new Error('network down');
+        return fetchAll(token, { ...opts, limit: 1 });
+      });
+      await expect(t.bob.drainMailbox()).rejects.toThrow('network down');
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(2);
+    });
+
+    it('keeps holding a group whose Welcome is on a page that cannot be fetched', async () => {
+      let answer: boolean | undefined = false;
+      const t = await setupOffline({ isGroupConversation: async () => answer });
+      answer = undefined;
+      const api = t.bobApis.messagingApi;
+      const [one, ...rest] = t.backend.mailboxes.get('dev-bob')!;
+      const welcome = { ...one!, envelopeId: 'welcome', kind: 'welcome' as const, conversationId: 'aa', seq: rest[0]!.seq + 0.5 };
+      const following = { ...one!, envelopeId: 'following', conversationId: 'aa', seq: rest[0]!.seq + 0.6 };
+      t.backend.mailboxes.set('dev-bob', [one!, rest[0]!, welcome]);
+      await t.bob.start();
+      await waitFor(() => t.bob.getSnapshot().connectionState === 'connected');
+      await t.bob.drainMailbox();
+      expect(t.backend.mailboxes.get('dev-bob')!.map((e) => e.envelopeId)).toEqual(['welcome']);
+
+      const fetchMailbox = vi.spyOn(api, 'fetchMailbox');
+      fetchMailbox.mockResolvedValueOnce({ envelopes: [one!], hasMore: true }).mockRejectedValueOnce(new Error('network down'));
+      await expect(t.bob.drainMailbox()).rejects.toThrow('network down');
+
+      t.backend.mailboxes.get('dev-bob')!.push(following);
+      t.backend.activeSockets.get('dev-bob')!.socket.push({ type: 'envelope.deliver', ...following });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(t.backend.mailboxes.get('dev-bob')!.map((e) => e.envelopeId)).toEqual(['welcome', 'following']);
+    });
+
+    it('repeats only the unfinished part of a group change', async () => {
+      const backend = new InMemoryBackend();
+      const aliceWasm = await createRealWasmDevice();
+      const bobWasm = await createRealWasmDevice();
+      const carolWasm = await createRealWasmDevice();
+      const onGroupCommitProcessed = vi.fn(async () => undefined);
+      const bob = new ChatEngine({
+        accountId: 'acc-bob',
+        deviceId: 'dev-bob',
+        getAccessToken: async () => 'jwt-bob',
+        ...backend.createClientApis('acc-bob', 'dev-bob'),
+        messageStore: createMemoryMessageStore(),
+        mlsStateStore: createMemoryMlsStateStore(),
+        crypto: bobWasm.crypto,
+        isGroupConversation: async () => true,
+        onGroupCommitProcessed,
+        mailboxRetryMs: 60_000,
+      });
+      enginesToStop.push(bob);
+
+      const created = await aliceWasm.run(() => webCrypto.createGroup([bobWasm.keyPackage, carolWasm.keyPackage]));
+      const groupId = Array.from(created.groupId, (b) => b.toString(16).padStart(2, '0')).join('');
+      const aliceApi = backend.createClientApis('acc-alice', 'dev-alice').messagingApi;
+      await aliceApi.createConversation('jwt-alice', {
+        conversationId: groupId,
+        members: [
+          { accountId: 'acc-alice', deviceId: 'dev-alice' },
+          { accountId: 'acc-bob', deviceId: 'dev-bob' },
+        ],
+        welcomes: [{ envelopeId: 'welcome-bob', recipientDeviceId: 'dev-bob', payload: toBase64(created.welcome!) }],
+      });
+      const staged = await aliceWasm.run(async () => {
+        const out = await webCrypto.stageSelfUpdate(created.groupId);
+        await webCrypto.mergePendingCommit(created.groupId);
+        return out;
+      });
+      await aliceApi.sendMessageEnvelope('jwt-alice', groupId, { envelopeId: 'env-commit', payload: toBase64(staged.commit), kind: 'commit' });
+      const text = { type: 'text', messageId: 'after', body: 'After', sentAt: 1, senderAccountId: 'acc-alice' } as const;
+      const encrypted = await aliceWasm.crypto.encryptMessage(created.groupId, encodeChatPayload(text));
+      await aliceApi.sendMessageEnvelope('jwt-alice', groupId, { envelopeId: 'env-after', payload: toBase64(encrypted.ciphertext), kind: 'application' });
+
+      onGroupCommitProcessed.mockRejectedValueOnce(new Error('network down'));
+      await bob.drainMailbox();
+      expect((bob.getSnapshot().messagesByConversation[groupId] ?? []).map((m) => m.body)).toEqual(['After']);
+      expect(backend.mailboxes.get('dev-bob')!.map((e) => e.envelopeId)).toEqual(['env-commit']);
+
+      await bob.drainMailbox();
+      expect(onGroupCommitProcessed).toHaveBeenCalledTimes(2);
+      expect(backend.getMailboxCount('dev-bob')).toBe(0);
+    });
+
+    it('re-sends the remaining messages when merging two chats is interrupted', async () => {
+      const backend = new InMemoryBackend();
+      const { alice, bob, bobApis } = await setupPair(backend, { mailboxRetryMs: 60_000 });
+      const aliceConv = await alice.startOrGetConversation('acc-bob', 'dev-bob');
+      const bobConv = await bob.startOrGetConversation('acc-alice', 'dev-alice');
+      await alice.sendText(aliceConv.conversationId, 'From Alice');
+      await bob.sendText(bobConv.conversationId, 'From Bob 1');
+      await bob.sendText(bobConv.conversationId, 'From Bob 2');
+
+      vi.spyOn(bobApis.messagingApi, 'sendMessageEnvelope').mockRejectedValueOnce(new Error('network down'));
+      await bob.drainMailbox();
+      const bodies = (engine: ChatEngine) =>
+        Object.values(engine.getSnapshot().messagesByConversation).flat().map((m) => m.body).sort();
+      expect(bodies(bob)).toEqual(['From Alice', 'From Bob 1', 'From Bob 2']);
+
+      await bob.drainMailbox();
+      await alice.drainMailbox();
+      expect(bodies(alice)).toEqual(['From Alice', 'From Bob 1', 'From Bob 2']);
+      await bob.drainMailbox();
+      expect(backend.getMailboxCount('dev-bob')).toBe(0);
+    });
+
+    it('does not lose messages kept until their Welcome when one of them cannot be finished', async () => {
+      const backend = new InMemoryBackend();
+      const { alice, bob, bobApis } = await setupPair(backend, { mailboxRetryMs: 60_000 });
+      const conv = await alice.startOrGetConversation('acc-bob', 'dev-bob');
+      await alice.sendText(conv.conversationId, 'First');
+      await alice.sendText(conv.conversationId, 'Second');
+      const [welcome, ...messages] = backend.mailboxes.get('dev-bob')!;
+      backend.mailboxes.set('dev-bob', messages);
+      await bob.drainMailbox();
+      expect(backend.getMailboxCount('dev-bob')).toBe(0);
+
+      backend.mailboxes.set('dev-bob', [welcome!]);
+      vi.spyOn(bobApis.messagingApi, 'sendMessageEnvelope').mockRejectedValueOnce(new Error('network down'));
+      await bob.drainMailbox();
+      expect((bob.getSnapshot().messagesByConversation[conv.conversationId] ?? []).map((m) => m.body)).toEqual(['First', 'Second']);
+      expect(backend.getMailboxCount('dev-bob')).toBe(0);
+
+      await bob.drainMailbox();
+      await alice.drainMailbox();
+      const statuses = (alice.getSnapshot().messagesByConversation[conv.conversationId] ?? []).map((m) => m.receiptStatus);
+      expect(statuses).toEqual(['delivered', 'delivered']);
     });
   });
 

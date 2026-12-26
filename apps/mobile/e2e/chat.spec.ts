@@ -10,6 +10,7 @@ const ARTIFACTS = process.env['CHAT_E2E_ARTIFACTS'] ?? resolve(__dirname, '../..
 
 const SENTINEL_ONLINE = 'SENTINEL_M4_ONLINE_MSG_7711';
 const SENTINEL_OFFLINE = 'SENTINEL_M4_OFFLINE_MSG_8822';
+const SENTINEL_OFFLINE_FIRST = 'SENTINEL_M4_BACKLOG_MSG_8811';
 const SENTINEL_NOREAD = 'SENTINEL_M4_NOREAD_MSG_9933';
 
 const PHONE_ALICE = '+380507711001';
@@ -188,16 +189,26 @@ test('M4 E2EE 1:1 chat: OPRF discovery, online/offline delivery, receipts, typin
     // --- DoD 2 (part 2): Offline store-and-forward delivery & 0 Mailbox rows after ack ---
     await bob.page.close();
 
+    await aliceComposer.getByRole('textbox', { name: 'Message' }).fill(SENTINEL_OFFLINE_FIRST);
+    await aliceComposer.getByRole('button', { name: 'Send' }).click();
+    await expect(aliceChat.getByTestId('chat-messages').getByText(SENTINEL_OFFLINE_FIRST)).toBeVisible();
     await aliceComposer.getByRole('textbox', { name: 'Message' }).fill(SENTINEL_OFFLINE);
     await aliceComposer.getByRole('button', { name: 'Send' }).click();
     await expect(aliceChat.getByTestId('chat-messages').getByText(SENTINEL_OFFLINE)).toBeVisible();
 
     // Mailbox holds the queued envelope while Bob is offline.
-    await expect.poll(() => countMailboxRows(bob.deviceId), { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => countMailboxRows(bob.deviceId), { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
 
     // Bob reopens the app (session + MLS state + MessageStore restored), drains Mailbox, sees both messages in order.
     const bobPageReopened = await bob.context.newPage();
     bob.problems.push(...watch(bobPageReopened));
+    // Bob's first request to send (the receipt for the first message) fails: the second message must still appear.
+    let sends = 0;
+    await bobPageReopened.route(/\/v1\/conversations\/[^/]+\/messages$/, async (route) => {
+      sends += 1;
+      if (sends > 1) return route.continue();
+      return route.abort();
+    });
     await bobPageReopened.goto(`${BASE}/home`);
     await expect(bobPageReopened.getByTestId('conversations-list')).toBeVisible({ timeout: 15_000 });
     await expect(bobPageReopened.getByTestId('conversations-list').getByText(SENTINEL_OFFLINE)).toBeVisible({ timeout: 15_000 });
@@ -205,22 +216,25 @@ test('M4 E2EE 1:1 chat: OPRF discovery, online/offline delivery, receipts, typin
     const bobReopenedChat = bobPageReopened.getByTestId('chat-screen');
     await expect(bobReopenedChat).toBeVisible();
     await expect(bobReopenedChat.getByTestId('chat-messages').getByText(SENTINEL_ONLINE)).toBeVisible();
+    await expect(bobReopenedChat.getByTestId('chat-messages').getByText(SENTINEL_OFFLINE_FIRST)).toBeVisible();
     await expect(bobReopenedChat.getByTestId('chat-messages').getByText(SENTINEL_OFFLINE)).toBeVisible();
+    expect(sends).toBeGreaterThan(0);
 
     // Verify ordering: online message precedes offline message in DOM text.
     const bobMessagesText = (await bobReopenedChat.getByTestId('chat-messages').textContent()) ?? '';
     expect(bobMessagesText.indexOf(SENTINEL_ONLINE)).toBeGreaterThanOrEqual(0);
-    expect(bobMessagesText.indexOf(SENTINEL_OFFLINE)).toBeGreaterThan(bobMessagesText.indexOf(SENTINEL_ONLINE));
+    expect(bobMessagesText.indexOf(SENTINEL_OFFLINE_FIRST)).toBeGreaterThan(bobMessagesText.indexOf(SENTINEL_ONLINE));
+    expect(bobMessagesText.indexOf(SENTINEL_OFFLINE)).toBeGreaterThan(bobMessagesText.indexOf(SENTINEL_OFFLINE_FIRST));
 
     // Mailbox must hold 0 rows after ack!
     await expect.poll(() => countMailboxRows(), { timeout: 15_000 }).toBe(0);
 
     // Zero plaintext message sentinels or phone numbers in Postgres messaging schema or any service log.
     const messagingDump = await dumpSchemaText('messaging');
-    for (const sentinel of [SENTINEL_ONLINE, SENTINEL_OFFLINE, PHONE_ALICE, PHONE_BOB]) {
+    for (const sentinel of [SENTINEL_ONLINE, SENTINEL_OFFLINE_FIRST, SENTINEL_OFFLINE, PHONE_ALICE, PHONE_BOB]) {
       expect(messagingDump).not.toContain(sentinel);
     }
-    assertLogsContainNone([SENTINEL_ONLINE, SENTINEL_OFFLINE, PHONE_ALICE, PHONE_BOB]);
+    assertLogsContainNone([SENTINEL_ONLINE, SENTINEL_OFFLINE_FIRST, SENTINEL_OFFLINE, PHONE_ALICE, PHONE_BOB]);
 
     // --- DoD 5 (part 4): Privacy toggles (Presence -> Nobody, Read Receipts -> Off) ---
     await bobReopenedChat.getByTestId('chat-back').click();
@@ -237,7 +251,7 @@ test('M4 E2EE 1:1 chat: OPRF discovery, online/offline delivery, receipts, typin
     // Alice sees Bob's presence flip to hidden.
     await expect(aliceChat.getByTestId('chat-presence')).toHaveText('Status hidden', { timeout: 10_000 });
 
-    // Bob returns to the chat screen; Alice sends a 3rd message -> Delivered only, never Read.
+    // Bob returns to the chat screen; Alice sends a 4th message -> Delivered only, never Read.
     await bobPageReopened.getByTestId('settings-back').click();
     await expect(bobPageReopened.getByTestId('conversations-list')).toBeVisible();
     await bobPageReopened.getByTestId('conversations-list').getByText(SENTINEL_OFFLINE).click();
@@ -247,12 +261,12 @@ test('M4 E2EE 1:1 chat: OPRF discovery, online/offline delivery, receipts, typin
     await aliceComposer.getByRole('button', { name: 'Send' }).click();
     await expect(bobReopenedChat.getByTestId('chat-messages').getByText(SENTINEL_NOREAD)).toBeVisible({ timeout: 15_000 });
 
-    // Alice's 3rd message advances to Delivered (delivered receipt still sent) but NOT Read (suppressed by Bob's toggle).
+    // Alice's 4th message advances to Delivered (delivered receipt still sent) but NOT Read (suppressed by Bob's toggle).
     await expect(aliceChat.getByLabel('Delivered', { exact: true })).toHaveCount(1, { timeout: 15_000 });
-    // Wait briefly to confirm no delayed Read receipt arrives for the 3rd message (only first 2 messages are Read).
+    // Wait briefly to confirm no delayed Read receipt arrives for the 4th message (only the first 3 messages are Read).
     await alice.page.waitForTimeout(1_000);
     await expect(aliceChat.getByLabel('Delivered', { exact: true })).toHaveCount(1);
-    await expect(aliceChat.getByLabel('Read', { exact: true })).toHaveCount(2);
+    await expect(aliceChat.getByLabel('Read', { exact: true })).toHaveCount(3);
 
     await expect.poll(() => countMailboxRows(), { timeout: 15_000 }).toBe(0);
 
@@ -296,14 +310,14 @@ test('M4 E2EE 1:1 chat: OPRF discovery, online/offline delivery, receipts, typin
         }),
     );
 
-    expect(rawIdb.length).toBeGreaterThanOrEqual(4); // ≥ 1 conversation + 3 messages
+    expect(rawIdb.length).toBeGreaterThanOrEqual(5); // ≥ 1 conversation + 4 messages
     expect(rawIdb.every((r) => r.sealed)).toBe(true);
-    for (const sentinel of [SENTINEL_ONLINE, SENTINEL_OFFLINE, SENTINEL_NOREAD]) {
+    for (const sentinel of [SENTINEL_ONLINE, SENTINEL_OFFLINE_FIRST, SENTINEL_OFFLINE, SENTINEL_NOREAD]) {
       expect(rawIdb.every((r) => !r.text.includes(sentinel))).toBe(true);
     }
 
-    // Final sweep across all service logs after all 3 messages.
-    assertLogsContainNone([SENTINEL_ONLINE, SENTINEL_OFFLINE, SENTINEL_NOREAD, PHONE_ALICE, PHONE_BOB]);
+    // Final sweep across all service logs after all 4 messages.
+    assertLogsContainNone([SENTINEL_ONLINE, SENTINEL_OFFLINE_FIRST, SENTINEL_OFFLINE, SENTINEL_NOREAD, PHONE_ALICE, PHONE_BOB]);
 
     await alice.page.screenshot({ path: join(ARTIFACTS, 'alice-chat-final.png') });
     await bobPageReopened.screenshot({ path: join(ARTIFACTS, 'bob-chat-final.png') });
