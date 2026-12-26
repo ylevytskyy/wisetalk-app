@@ -21,7 +21,7 @@ A push about a call has the form the phone's call library reads, the app registe
 ## Requirements
 | # | User requirement | Scenario and expected result | Criteria |
 |---|---|---|---|
-| R1 | The app registers the device's push token | Given a signed-in phone, when the app starts or the token changes, then the token is sent to the server for this device; on the web nothing is sent | D1 |
+| R1 | The app registers the device's push token | Given a signed-in phone, when the app starts or the token changes, then the token is sent to the server for this device; the web file sends nothing (read, not tested) | D1 |
 | R2 | The push has the form the library reads | Given an incoming call, when the push is sent through Apple or Google, then it has the envelope and the fields the library requires and no caller name or phone number | D2 |
 | R3 | The bridge uses the events the library has, and the app uses the bridge | Given the library's own JavaScript, when the user answers or declines on the system call screen, then the engine accepts or declines that call; when the call ends elsewhere, the system screen closes | D1, D3 |
 | R4 | A cancelled call does not show "Invalid Call" on an iPhone | Given a cancelled call, when the server sends the cancel, then no call push goes to Apple; Android gets a data message its background task understands | D1, D2 |
@@ -35,6 +35,8 @@ A push about a call has the form the phone's call library reads, the app registe
 | I2 | A captured push keeps its flat form for local checks (output) | `apps/svc-notifications/src/providers/capture.provider.ts` | unchanged | preserved | D2, D5 |
 | I3 | A push holds no names, phone numbers or message text (output) | `apps/svc-notifications/src/payload.ts` | same file | preserved | D2 |
 | I4 | A token refused by Apple or Google is removed (side effect) | `apps/svc-notifications/src/notifications.service.ts` | same file | preserved | D2 |
+| I6 | An iPhone starts its call audio when a call connects (side effect) | `libs/client/calls/src/livekit-adapter.native.ts` | same file, per call; left to the system for calls its screen shows | changed | D1; sound needs a phone |
+| I7 | The old bridge and its tests with a made-up library (state) | `libs/client/calls/src/voip-bridge.native.ts` | `libs/client/calls/src/voip-bridge.ts` | replaced | D1 |
 | I5 | A failed push does not fail the call (error) | `apps/svc-calls/src/calls.service.ts` | same file | preserved | D2 |
 
 ## Done criteria
@@ -57,7 +59,7 @@ A push about a call has the form the phone's call library reads, the app registe
 
 ### Build
 - [x] Red seen on the unfixed code for the right reason
-- [x] Green on the same commands
+- [x] Green on the same commands (E2 used a temporary test, now covered by D1)
 
 ### Verify
 - [x] Security report lines recorded
@@ -74,16 +76,17 @@ A push about a call has the form the phone's call library reads, the app registe
 | E2 | `cd apps/mobile && pnpm exec jest --selectProjects app --testPathPattern voip-red` | EXEC | RED | `evidence/red-app.log` | unfixed code: the bridge calls functions the library does not have and nothing in the app starts it; the temporary test was removed |
 | E3 | `pnpm nx run client-calls:test --skip-nx-cache` | EXEC | RED | `evidence/red-engine.log` | 961dd6a: after a hang-up or a mute while connecting the microphone starts |
 | E4 | `pnpm nx run client-calls:test --skip-nx-cache; cd apps/mobile && pnpm exec jest --selectProjects app --testPathPattern system-calls` | EXEC | RED | `evidence/red-review2.log` | 9ebd83f: a late reply of an ended call changes the next one; a hang-up inside connecting starts the microphone; an early mute is lost |
-| E5 | `pnpm nx run-many -t test -p client-calls client-api mobile --skip-nx-cache` | EXEC | VERIFIED | `evidence/d1.log` | 6086664 |
-| E6 | `pnpm nx run-many -t test -p svc-notifications svc-calls --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | 6086664 |
-| E7 | `cd apps/mobile && pnpm exec expo export --platform ios --platform android --no-bytecode --output-dir /tmp/wt-native-new && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/ios/*.js && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/android/*.js` | EXEC | VERIFIED | `evidence/d3.log` | 6086664 |
-| E8 | `pnpm nx run-many -t lint -p client-calls svc-notifications svc-calls mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p svc-notifications svc-calls --skip-nx-cache && pnpm nx run client-calls:build --skip-nx-cache` | EXEC | VERIFIED | `evidence/d4.log` | 6086664 |
-| E9 | `pnpm nx run mobile:calls-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d5.log` | 6086664 |
+| E11 | `pnpm nx run client-calls:test --skip-nx-cache` | EXEC | RED | `evidence/red-review3.log` | 6086664: a failed call ends without a reason when the server reports the end first |
+| E5 | `pnpm nx run-many -t test -p client-calls client-api mobile --skip-nx-cache` | EXEC | VERIFIED | `evidence/d1.log` | 72c577b |
+| E6 | `pnpm nx run-many -t test -p svc-notifications svc-calls --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | 72c577b |
+| E7 | `cd apps/mobile && pnpm exec expo export --platform ios --platform android --no-bytecode --output-dir /tmp/wt-native-new && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/ios/*.js && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/android/*.js` | EXEC | VERIFIED | `evidence/d3.log` | 72c577b |
+| E8 | `pnpm nx run-many -t lint -p client-calls svc-notifications svc-calls mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p svc-notifications svc-calls --skip-nx-cache && pnpm nx run client-calls:build --skip-nx-cache` | EXEC | VERIFIED | `evidence/d4.log` | 72c577b |
+| E9 | `pnpm nx run mobile:calls-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d5.log` | 72c577b |
 | E10 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, dependencies SKIP (none changed), network SKIP (no approved layer named; by hand: requests go through client-api), permissions PASS; by hand: no new environment keys, no server access rule changed, pushes carry no names or numbers |
 
 ## Known limits
 - Nothing was tried on a phone: push delivery, the order in which iOS starts the call audio, and the sound of calls the system screen does not show (outgoing ones) need a device and keys.
-- An iPhone that is locked when the push starts the closed app probably cannot read the saved sign-in: the system screen rings, but answering fails until the phone is unlocked. Changing how the sign-in is stored is a security decision of its own.
+- An iPhone that is locked when the push starts the closed app probably cannot read the saved sign-in: the system screen rings, but answering fails until the phone is unlocked, and a call the caller cancelled keeps ringing until it times out. Changing how the sign-in is stored is a security decision of its own.
 - A decline pressed while the app's JavaScript does not run yet does not reach the server: the caller hears ringing until the call times out.
 - A closed app shows "WiseTalk Call", not the caller's name (ADR 0012).
 - A group too large for call pushes sends a plain notification instead, and iPhones do not register for those yet.
@@ -91,13 +94,14 @@ A push about a call has the form the phone's call library reads, the app registe
 
 ## Criteria changes
 - Task scope: R3 does not hold for an iPhone that is locked when a push starts the closed app, nor for a decline pressed before the app's JavaScript runs (Known limits 2 and 3) — waits for the owner, O2
+- Task scope: Android asks for the microphone and notification permissions, both declared before, right after sign-in instead of never — waits for the owner, O2
 
 ## Refute pass
-Refute pass: pending
+Refute pass: pending · an independent reviewer rejected three versions (a hang-up while connecting left the microphone on; late replies changed the next call; failed calls gave no reason), all fixed, and approved 72c577b
 
 ## Handoff note
 Not from a ticket.
 
 ## Open items and blockers
 - [ ] O1 CI on the pull request — needs: a finished run, from GitHub
-- [ ] O2 the narrowed R3 under Criteria changes — needs: acceptance, from the owner
+- [ ] O2 both lines under Criteria changes — needs: acceptance, from the owner
