@@ -286,8 +286,11 @@ export class ChatEngine {
   private readonly processedEnvelopeIds = new Set<string>();
   /** What MLS gave for envelopes that are not finished yet: it opens each one only once. */
   private readonly openedEnvelopes = new Map<string, unknown>();
-  /** Messages kept until their Welcome that could not be finished; they are no longer in the Mailbox. */
-  private unfinishedBuffered: { groupIdHex: string; senderDeviceId: string; item: BufferedEnvelope }[] = [];
+  /**
+   * Groups whose messages kept until their Welcome are not all finished, by group id. Those are no longer in the
+   * Mailbox. After a start every known group is listed once, because the last run may have left some in the store.
+   */
+  private readonly unfinishedBuffered = new Map<string, { senderDeviceId: string; items: BufferedEnvelope[] }>();
   /** Messages still to be re-sent into the group that won a concurrent start, by group id. */
   private readonly unfinishedResends = new Map<string, StoredMessage[]>();
   /**
@@ -380,6 +383,10 @@ export class ChatEngine {
     this.started = true;
 
     await this.hydrateFromStore();
+    for (const conv of this.conversations.values()) {
+      if (this.unfinishedBuffered.has(conv.groupId)) continue;
+      this.unfinishedBuffered.set(conv.groupId, { senderDeviceId: conv.peerDeviceId, items: [] });
+    }
 
     try {
       const token = await this.getAccessToken();
@@ -1304,7 +1311,10 @@ export class ChatEngine {
     this.unreachedHeldIds.clear();
     let allFinished: boolean;
     try {
-      const bufferedFinished = await this.finishBuffered(this.unfinishedBuffered.splice(0));
+      let bufferedFinished = true;
+      for (const [groupIdHex, { senderDeviceId }] of [...this.unfinishedBuffered]) {
+        bufferedFinished = (await this.finishBuffered(groupIdHex, senderDeviceId)) && bufferedFinished;
+      }
       allFinished = (await this.drainMailboxPages()) && bufferedFinished;
     } catch (err) {
       for (const id of this.unreachedHeldIds) this.heldConversationIds.add(id);
@@ -1423,7 +1433,17 @@ export class ChatEngine {
         this.scheduleMailboxRetry();
         return false;
       }
-      const joinedGroupId = await this.processWelcome(envelope, rawBytes, isGroup);
+      let joinedGroupId: string;
+      try {
+        joinedGroupId = await this.processWelcome(envelope, rawBytes, isGroup);
+      } catch (err) {
+        // Without its chat, the next message would open a second one: it waits for the retry of this Welcome.
+        const joined = this.openedEnvelopes.get(envelope.envelopeId) as JoinedConversation | undefined;
+        if (joined !== undefined && this.resolveConversation(bytesToHex(joined.groupId)) === undefined) {
+          this.heldConversationIds.add(envelope.conversationId);
+        }
+        throw err;
+      }
       await this.shareProfileName(this.resolveConversation(joinedGroupId));
       this.markProcessed(envelope.envelopeId);
       return true;
@@ -1470,7 +1490,8 @@ export class ChatEngine {
         updatedAt: this.now(),
         group: {
           ...existing.group,
-          epoch: result.epoch,
+          // A repeated older commit must not take the epoch back.
+          epoch: Math.max(existing.group.epoch, result.epoch),
           removed: existing.group.removed || result.removedSelf,
         },
       };
@@ -1492,6 +1513,7 @@ export class ChatEngine {
     welcomeBytes: Uint8Array,
     envelopeIsGroup: boolean | undefined,
   ): Promise<string> {
+    const isRetry = this.openedEnvelopes.has(envelope.envelopeId);
     const joined = await this.openOnce(envelope.envelopeId, () => this.crypto.joinFromWelcome(welcomeBytes));
     this.unreachedHeldIds.delete(envelope.conversationId);
     await this.persistMlsState();
@@ -1553,7 +1575,9 @@ export class ChatEngine {
               members: [],
             },
           };
-      await this.saveConversation(conv);
+      // A repeated Welcome must not undo the changes that came after it.
+      const alreadySaved = isRetry && existingById?.group !== undefined && existingById.group.epoch >= joined.epoch;
+      if (!alreadySaved) await this.saveConversation(conv);
       await this.drainPreWelcomeBuffer(incomingGroupId, envelope.senderDeviceId);
       await this.onGroupWelcomeReceived?.(incomingGroupId);
       await this.reloadConversationInternal(incomingGroupId);
@@ -1647,35 +1671,46 @@ export class ChatEngine {
   }
 
   private async drainPreWelcomeBuffer(groupIdHex: string, fallbackSenderDeviceId: string): Promise<void> {
-    const buffered = await this.messageStore.drainPreWelcome(groupIdHex);
-    const finished = await this.finishBuffered(
-      buffered.map((item) => ({ groupIdHex, senderDeviceId: fallbackSenderDeviceId, item })),
-    );
-    if (!finished) this.scheduleMailboxRetry();
+    if (!(await this.finishBuffered(groupIdHex, fallbackSenderDeviceId))) this.scheduleMailboxRetry();
   }
 
-  /** Resolves to false when an item was kept for a retry. An item that cannot be opened is dropped. */
-  private async finishBuffered(entries: typeof this.unfinishedBuffered): Promise<boolean> {
-    let allFinished = true;
-    for (const entry of entries) {
-      const { groupIdHex, senderDeviceId, item } = entry;
+  /** Resolves to false when a message was kept for a retry. One that cannot be opened is dropped. */
+  private async finishBuffered(groupIdHex: string, senderDeviceId: string): Promise<boolean> {
+    const items = this.unfinishedBuffered.get(groupIdHex)?.items ?? [];
+    const kept: BufferedEnvelope[] = [];
+    try {
+      for (const item of await this.messageStore.drainPreWelcome(groupIdHex)) {
+        if (!items.some((known) => known.envelopeId === item.envelopeId)) items.push(item);
+      }
+    } catch {
+      this.unfinishedBuffered.set(groupIdHex, { senderDeviceId, items });
+      return false;
+    }
+    for (const item of items) {
       try {
         await this.processApplicationEnvelope(groupIdHex, senderDeviceId, item.envelopeId, item.ciphertext, item.receivedAt);
         this.markProcessed(item.envelopeId);
       } catch (err) {
         if (err instanceof UnopenableEnvelopeError) continue;
-        this.unfinishedBuffered.push(entry);
-        allFinished = false;
+        kept.push(item);
+        // Back to the store, so that a restart does not lose it.
+        await this.messageStore.bufferPreWelcome(groupIdHex, item).catch(() => undefined);
       }
     }
-    return allFinished;
+    if (kept.length === 0) this.unfinishedBuffered.delete(groupIdHex);
+    else this.unfinishedBuffered.set(groupIdHex, { senderDeviceId, items: kept });
+    return kept.length === 0;
   }
 
   private async finishResends(groupIdHex: string): Promise<void> {
     const conv = this.resolveConversation(groupIdHex);
     const messages = this.unfinishedResends.get(groupIdHex) ?? [];
     while (conv !== undefined && messages.length > 0) {
-      await this.resendMessageIntoGroup(conv, messages[0]!);
+      try {
+        await this.resendMessageIntoGroup(conv, messages[0]!);
+      } catch (err) {
+        if (!isRefusedForGood(err)) throw err;
+      }
       messages.shift();
     }
     this.unfinishedResends.delete(groupIdHex);
@@ -1734,8 +1769,12 @@ export class ChatEngine {
     ciphertext: Uint8Array,
     receivedAt: number,
   ): Promise<void> {
-    const saved = this.findSavedByEnvelope(groupIdHex, senderDeviceId, envelopeId);
+    const saved = this.findSavedByEnvelope(groupIdHex, envelopeId);
     if (saved !== undefined) {
+      if (saved.systemEvent !== undefined) {
+        await this.onGroupSystemEventReceived?.(saved.conversationId, saved.systemEvent);
+        await this.reloadConversationInternal(saved.conversationId);
+      }
       await this.sendDeliveredReceipt(saved);
       return;
     }
@@ -1763,11 +1802,15 @@ export class ChatEngine {
   }
 
   /** The message this envelope already brought, when only what follows saving it was left unfinished. */
-  private findSavedByEnvelope(groupIdHex: string, senderDeviceId: string, envelopeId: string): StoredMessage | undefined {
-    const conversationId = this.groupIdToConversationId.get(groupIdHex) ?? groupIdHex;
-    return this.messagesByConversation
-      .get(conversationId)
-      ?.find((m) => m.envelopeId === envelopeId && m.senderDeviceId === senderDeviceId);
+  private findSavedByEnvelope(groupIdHex: string, envelopeId: string): StoredMessage | undefined {
+    const conv = this.resolveConversation(groupIdHex);
+    // After a restart nothing tells which chat the losing group of a concurrent start was merged into.
+    const lists = conv === undefined ? [...this.messagesByConversation.values()] : [this.messagesByConversation.get(conv.conversationId) ?? []];
+    for (const list of lists) {
+      const saved = list.find((m) => m.envelopeId === envelopeId);
+      if (saved !== undefined) return saved;
+    }
+    return undefined;
   }
 
   /** Only other people's messages get a receipt, and one the server refuses for good is not worth a retry. */
