@@ -85,6 +85,8 @@ export class RealtimeGateway implements BeforeApplicationShutdown {
   private readonly log = new Logger('realtime-gateway');
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
   private readonly connections = new Set<ConnectionState>();
+  /** Disconnects still releasing their channels and presence in Valkey. */
+  private readonly cleanups = new Set<Promise<void>>();
   private readonly ipConnections = new Map<string, number>();
   private readonly deviceConnections = new Map<string, number>();
   private readonly authTimeoutMs: number;
@@ -565,7 +567,13 @@ export class RealtimeGateway implements BeforeApplicationShutdown {
     }
   }
 
-  private async cleanup(conn: ConnectionState): Promise<void> {
+  private cleanup(conn: ConnectionState): Promise<void> {
+    const done = this.release(conn).finally(() => this.cleanups.delete(done));
+    this.cleanups.add(done);
+    return done;
+  }
+
+  private async release(conn: ConnectionState): Promise<void> {
     if (conn.closed) return;
     conn.closed = true;
     this.connections.delete(conn);
@@ -632,17 +640,18 @@ export class RealtimeGateway implements BeforeApplicationShutdown {
     if (this.httpServer !== undefined && this.upgradeHandler !== undefined) {
       this.httpServer.off('upgrade', this.upgradeHandler);
     }
-    const active = [...this.connections];
-    for (const conn of active) {
+    for (const conn of [...this.connections]) {
       conn.ws.close(1001, 'SHUTDOWN');
+      void this.cleanup(conn);
     }
     const dropSilent = setTimeout(() => {
       for (const ws of this.wss.clients) ws.terminate();
     }, SHUTDOWN_GRACE_MS);
-    await Promise.all([
-      Promise.allSettled(active.map((c) => this.cleanup(c))),
-      new Promise<void>((resolve) => this.wss.close(() => resolve())),
-    ]);
+    await new Promise<void>((resolve) => this.wss.close(() => resolve()));
     clearTimeout(dropSilent);
+    // Also those of clients that left just before: Valkey is closed right after this.
+    await Promise.all(this.cleanups);
+    // One half-sent HTTP request would keep the server open too.
+    this.httpServer?.closeAllConnections();
   }
 }

@@ -15,7 +15,7 @@ import { createRealtime } from './realtime.app';
 import { WS_CLOSE_UNAUTHORIZED } from './ws/auth';
 import { WS_CLOSE_UNAVAILABLE } from './ws/gateway';
 import { startCuttableProxy, type CuttableProxy } from './test-support/cuttable-proxy';
-import { floorLastSeenBucket, LAST_SEEN_TTL_SECONDS, lastSeenKey } from './presence/presence.service';
+import { floorLastSeenBucket, LAST_SEEN_TTL_SECONDS, lastSeenKey, PresenceService } from './presence/presence.service';
 
 const ALICE = '5b0f6c0e-0000-4000-8000-000000000001';
 const ALICE_DEV = '5b0f6c0e-0000-4000-8000-000000000011';
@@ -566,6 +566,45 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
       expect(await pubValkey.scard(`presence:online:${accountId}`)).toBe(0);
       expect(await pubValkey.get(lastSeenKey(accountId))).not.toBeNull();
     }
+  });
+
+  it('shuts down while an HTTP request is only half sent', async () => {
+    await startStack();
+    const { port } = new URL(httpUrl);
+    const socket = net.connect(Number(port), '127.0.0.1');
+    socket.on('error', () => undefined);
+    await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
+    socket.write('GET /health HTTP/1.1\r\nHost: localhost\r\n');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const stopping = app!.close();
+    app = undefined;
+    const tooLong = new Promise((resolve) => setTimeout(() => resolve('still running after 5 s'), 5_000));
+    const outcome = await Promise.race([stopping.then(() => 'stopped'), tooLong]);
+    socket.destroy();
+    expect(outcome).toBe('stopped');
+  });
+
+  it('waits on shutdown for a client that left just before to be marked offline', async () => {
+    await startStack();
+    const alice = track(new TestWsClient(wsUrl, { authorization: `Bearer ${signer({ accountId: ALICE, deviceId: ALICE_DEV }, nowMs).token}` }));
+    expect((await alice.nextFrame()).type).toBe('auth.ok');
+    const presence = app!.get(PresenceService);
+    const markOffline = presence.onDisconnect.bind(presence);
+    let begun = false;
+    presence.onDisconnect = async (...args) => {
+      begun = true;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await markOffline(...args);
+    };
+
+    await alice.close();
+    while (!begun) await new Promise((resolve) => setTimeout(resolve, 5));
+    await app!.close();
+    app = undefined;
+
+    expect(await pubValkey.scard(`presence:online:${ALICE}`)).toBe(0);
+    expect(await pubValkey.get(lastSeenKey(ALICE))).not.toBeNull();
   });
 
   describe('while Valkey is away', () => {
