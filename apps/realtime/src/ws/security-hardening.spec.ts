@@ -130,6 +130,52 @@ describe('DeliverySubscriber batching & concurrency', () => {
   });
 });
 
+describe('DeliverySubscriber when SUBSCRIBE fails', () => {
+  function pendingSubscribe() {
+    const sub = new FakeValkey();
+    const settle: Array<{ ok(): void; fail(): void }> = [];
+    sub.subscribe = (...channels: string[]) => {
+      sub.subscribeCalls.push(channels);
+      return new Promise<number>((resolve, reject) => {
+        settle.push({ ok: () => resolve(channels.length), fail: () => reject(new Error('down')) });
+      });
+    };
+    return { sub, settle, subscriber: new DeliverySubscriber(sub as unknown as Valkey, sub as unknown as Valkey, {} as never) };
+  }
+
+  it('subscribes again after a failure that two connections were waiting for', async () => {
+    const { sub, settle, subscriber } = pendingSubscribe();
+    const first = subscriber.subscribe('mailbox:d1', vi.fn());
+    const second = subscriber.subscribe('mailbox:d1', vi.fn());
+    settle[0]!.fail();
+    await expect(first).rejects.toThrow('down');
+    await expect(second).rejects.toThrow('down');
+
+    const handler = vi.fn();
+    const third = subscriber.subscribe('mailbox:d1', handler);
+    expect(sub.subscribeCalls).toHaveLength(2);
+    settle[1]!.ok();
+    await third;
+    sub.emit('message', 'mailbox:d1', 'hello');
+    expect(handler).toHaveBeenCalledWith('hello');
+  });
+
+  it('a late failure does not remove a newer subscription to the same channel', async () => {
+    const { sub, settle, subscriber } = pendingSubscribe();
+    const gone = vi.fn();
+    const first = subscriber.subscribe('mailbox:d1', gone);
+    await subscriber.unsubscribe('mailbox:d1', gone);
+    const handler = vi.fn();
+    const second = subscriber.subscribe('mailbox:d1', handler);
+    settle[1]!.ok();
+    await second;
+    settle[0]!.fail();
+    await expect(first).rejects.toThrow('down');
+    sub.emit('message', 'mailbox:d1', 'hello');
+    expect(handler).toHaveBeenCalledWith('hello');
+  });
+});
+
 describe('RealtimeGateway M10 security & hot-path hardening', () => {
   const keys = makeKeys();
   const sign = createAccessTokenSigner({ kid: 'k1', privateKeyPem: keys.privateKeyPem });

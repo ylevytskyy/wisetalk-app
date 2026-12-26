@@ -52,6 +52,7 @@ export class DeliverySubscriber implements OnApplicationShutdown {
    */
   async subscribeMany(entries: ReadonlyArray<{ channel: string; handler: ChannelHandler }>): Promise<void> {
     const newChannels: string[] = [];
+    const newSets = new Map<string, Set<ChannelHandler>>();
     const waitPromises: Promise<void>[] = [];
 
     for (const { channel, handler } of entries) {
@@ -59,6 +60,7 @@ export class DeliverySubscriber implements OnApplicationShutdown {
       if (set === undefined) {
         set = new Set<ChannelHandler>();
         this.handlers.set(channel, set);
+        newSets.set(channel, set);
         newChannels.push(channel);
       } else {
         const pending = this.pendingSubs.get(channel);
@@ -75,12 +77,10 @@ export class DeliverySubscriber implements OnApplicationShutdown {
       try {
         await subPromise;
       } catch (err) {
-        // Roll back newly-registered handlers so a subsequent subscribe retries Valkey SUBSCRIBE.
-        for (const { channel, handler } of entries) {
-          if (!newChannels.includes(channel)) continue;
-          const set = this.handlers.get(channel);
-          set?.delete(handler);
-          if (set !== undefined && set.size === 0) this.handlers.delete(channel);
+        // Forget these channels so the next subscribe sends SUBSCRIBE again. Everyone else in the set was waiting for this
+        // same command and fails with it. A newer set for the channel belongs to a later subscribe and stays.
+        for (const [channel, set] of newSets) {
+          if (this.handlers.get(channel) === set) this.handlers.delete(channel);
         }
         throw err;
       } finally {
