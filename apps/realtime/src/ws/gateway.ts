@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { Inject, Injectable, Logger, type OnApplicationShutdown } from '@nestjs/common';
+import { Inject, Injectable, Logger, type BeforeApplicationShutdown } from '@nestjs/common';
 import type { AccessClaims } from '@wisetalk/server-kernel';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { callChannel, parseCallPubSubFrame } from '../calls/call-signaling';
@@ -10,6 +10,7 @@ import { deviceChannel, parseDevicePubSubFrame, parseRevokedPubSubMessage, revok
 import { PresenceService, presenceChannel } from '../presence/presence.service';
 import { PrivacyService } from '../presence/privacy.service';
 import { REALTIME_CONFIG, type RealtimeConfig } from '../realtime.config';
+import { settleWithin } from '../settle-within';
 import { extractBearerToken, WS_CLOSE_UNAUTHORIZED, WsAuthService } from './auth';
 import { TokenBucket } from './rate-limit';
 
@@ -18,6 +19,10 @@ export const WS_CLOSE_BACKPRESSURE = 4408;
 /** Standard "try again later": a dependency failed for this connection. Clients reconnect with backoff. */
 export const WS_CLOSE_UNAVAILABLE = 1013;
 
+/** How long clients and requests in progress get on shutdown before their sockets are dropped. */
+const SHUTDOWN_GRACE_MS = 3_000;
+/** How long shutdown then waits for Valkey to take the last disconnects: it may be away. */
+const RELEASE_GRACE_MS = 2_000;
 const WS_PATH = '/v1/ws';
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_ID_LEN = 128;
@@ -79,10 +84,12 @@ interface ConnectionState {
  * and authorized `presence.subscribe`/`presence.update`.
  */
 @Injectable()
-export class RealtimeGateway implements OnApplicationShutdown {
+export class RealtimeGateway implements BeforeApplicationShutdown {
   private readonly log = new Logger('realtime-gateway');
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
   private readonly connections = new Set<ConnectionState>();
+  /** Disconnects still releasing their channels and presence in Valkey. */
+  private readonly cleanups = new Set<Promise<void>>();
   private readonly ipConnections = new Map<string, number>();
   private readonly deviceConnections = new Map<string, number>();
   private readonly authTimeoutMs: number;
@@ -134,8 +141,14 @@ export class RealtimeGateway implements OnApplicationShutdown {
     if (this.httpServer === httpServer) return;
     this.httpServer = httpServer;
     this.upgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
-      if (pathname !== WS_PATH) {
+      // The address is whatever the caller sent; an exception thrown here would stop the process.
+      const url = URL.parse(req.url ?? '/', 'http://localhost');
+      if (url === null) {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (url.pathname !== WS_PATH) {
         socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
         socket.destroy();
         return;
@@ -557,7 +570,13 @@ export class RealtimeGateway implements OnApplicationShutdown {
     }
   }
 
-  private async cleanup(conn: ConnectionState): Promise<void> {
+  private cleanup(conn: ConnectionState): Promise<void> {
+    const done = this.release(conn).finally(() => this.cleanups.delete(done));
+    this.cleanups.add(done);
+    return done;
+  }
+
+  private async release(conn: ConnectionState): Promise<void> {
     if (conn.closed) return;
     conn.closed = true;
     this.connections.delete(conn);
@@ -612,7 +631,11 @@ export class RealtimeGateway implements OnApplicationShutdown {
     }
   }
 
-  async onApplicationShutdown(): Promise<void> {
+  /**
+   * Runs before the HTTP server closes: that waits for every open socket, WebSockets included, so closing them any later
+   * would never happen.
+   */
+  async beforeApplicationShutdown(): Promise<void> {
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
@@ -620,11 +643,20 @@ export class RealtimeGateway implements OnApplicationShutdown {
     if (this.httpServer !== undefined && this.upgradeHandler !== undefined) {
       this.httpServer.off('upgrade', this.upgradeHandler);
     }
-    const active = [...this.connections];
-    for (const conn of active) {
+    for (const conn of [...this.connections]) {
       conn.ws.close(1001, 'SHUTDOWN');
+      void this.cleanup(conn);
     }
-    await Promise.allSettled(active.map((c) => this.cleanup(c)));
+    // Repeats until the HTTP server has closed: a half-sent request that arrives meanwhile would keep it open too.
+    const dropOpen = setInterval(() => {
+      for (const ws of this.wss.clients) ws.terminate();
+      this.httpServer?.closeAllConnections();
+    }, SHUTDOWN_GRACE_MS);
+    dropOpen.unref();
+    this.httpServer?.once('close', () => clearInterval(dropOpen));
+
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
+    // Also those of clients that left just before: Valkey is closed right after this.
+    await settleWithin(Promise.all(this.cleanups), RELEASE_GRACE_MS);
   }
 }

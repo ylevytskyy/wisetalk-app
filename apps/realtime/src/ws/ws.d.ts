@@ -22,6 +22,7 @@ declare module 'ws' {
     send(data: string | Buffer, cb?: (err?: Error) => void): void;
     close(code?: number, data?: string | Buffer): void;
     terminate(): void;
+    pause(): void;
     ping(data?: unknown): void;
 
     on(event: 'open', listener: () => void): this;

@@ -222,7 +222,7 @@ describe('RealtimeGateway M10 security & hot-path hardening', () => {
     }
     openSockets = [];
     if (gateway !== undefined) {
-      await gateway.onApplicationShutdown();
+      await gateway.beforeApplicationShutdown();
       gateway = undefined;
     }
     if (server !== undefined) {
