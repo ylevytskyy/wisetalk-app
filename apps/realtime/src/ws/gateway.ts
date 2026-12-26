@@ -241,9 +241,13 @@ export class RealtimeGateway implements OnApplicationShutdown {
 
     // Browser WebSocket fallback: await initial `{ type: 'auth', token }` frame.
     conn.authTimer = setTimeout(() => {
-      if (conn.claims === undefined && !conn.closed) {
-        ws.close(WS_CLOSE_UNAUTHORIZED, 'AUTH_TIMEOUT');
+      if (conn.claims !== undefined || conn.closed) return;
+      if (conn.authInFlight) {
+        // The client did send its token; checking it is what takes too long.
+        this.failConnection(conn, new Error('auth check timed out'));
+        return;
       }
+      ws.close(WS_CLOSE_UNAUTHORIZED, 'AUTH_TIMEOUT');
     }, this.authTimeoutMs);
   }
 

@@ -1,10 +1,14 @@
-import { Inject, Injectable, type OnApplicationShutdown } from '@nestjs/common';
+import { Inject, Injectable, Logger, type OnApplicationShutdown } from '@nestjs/common';
 import type { Valkey } from '@wisetalk/server-kernel';
 import { RealtimeMessagingClient } from '../messaging/messaging.client';
 import { REALTIME_SUB_VALKEY, REALTIME_VALKEY } from '../realtime.config';
 
 export const mailboxChannel = (deviceId: string): string => `mailbox:${deviceId}`;
 export const typingChannel = (deviceId: string): string => `typing:${deviceId}`;
+
+const RESUBSCRIBE_RETRY_MS = 1_000;
+/** Channels per SUBSCRIBE when all of them are subscribed again: one replica can hold 100k channels. */
+const RESUBSCRIBE_BATCH = 1_000;
 
 export type ChannelHandler = (payload: string) => void;
 
@@ -21,6 +25,8 @@ export interface TypingPubSubMessage {
  */
 @Injectable()
 export class DeliverySubscriber implements OnApplicationShutdown {
+  private readonly log = new Logger('realtime-subscriber');
+  private resubscribeTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly handlers = new Map<string, Set<ChannelHandler>>();
   private readonly pendingSubs = new Map<string, Promise<void>>();
 
@@ -39,6 +45,23 @@ export class DeliverySubscriber implements OnApplicationShutdown {
           // Isolate per-connection handler errors.
         }
       }
+    });
+    this.subValkey.on('ready', () => this.resubscribe());
+  }
+
+  /** A new Valkey connection starts without subscriptions: subscribes every channel in use, until that succeeds. */
+  private resubscribe(): void {
+    clearTimeout(this.resubscribeTimer);
+    const channels = [...this.handlers.keys()];
+    const batches: Promise<unknown>[] = [];
+    for (let i = 0; i < channels.length; i += RESUBSCRIBE_BATCH) {
+      batches.push(this.subValkey.subscribe(...channels.slice(i, i + RESUBSCRIBE_BATCH)));
+    }
+    Promise.all(batches).catch((err: unknown) => {
+      this.log.warn(`resubscribe failed, retrying: ${err instanceof Error ? err.name : 'unknown error'}`);
+      clearTimeout(this.resubscribeTimer);
+      this.resubscribeTimer = setTimeout(() => this.resubscribe(), RESUBSCRIBE_RETRY_MS);
+      this.resubscribeTimer.unref();
     });
   }
 
@@ -126,6 +149,7 @@ export class DeliverySubscriber implements OnApplicationShutdown {
   }
 
   async onApplicationShutdown(): Promise<void> {
+    clearTimeout(this.resubscribeTimer);
     this.handlers.clear();
   }
 }

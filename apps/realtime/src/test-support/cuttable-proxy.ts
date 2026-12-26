@@ -5,18 +5,16 @@ export interface CuttableProxy {
   readonly port: number;
   /** Drops every open connection and refuses new ones until `restore`. */
   cut(): void;
-  restore(): void;
+  /** Cuts, once, as soon as a client sends `text`: the request never reaches the server. Resolves when that happens. */
+  cutWhenSent(text: string): Promise<void>;
+  restore(): Promise<void>;
   close(): Promise<void>;
 }
 
 export async function startCuttableProxy(target: { host: string; port: number }): Promise<CuttableProxy> {
   const sockets = new Set<net.Socket>();
-  let down = false;
+  let trap: { text: string; sprung: () => void } | undefined;
   const server = net.createServer((client) => {
-    if (down) {
-      client.destroy();
-      return;
-    }
     const upstream = net.connect(target.port, target.host);
     for (const s of [client, upstream]) {
       sockets.add(s);
@@ -27,27 +25,40 @@ export async function startCuttableProxy(target: { host: string; port: number })
         upstream.destroy();
       });
     }
-    client.pipe(upstream);
+    client.on('data', (chunk) => {
+      if (trap !== undefined && chunk.includes(trap.text)) {
+        const { sprung } = trap;
+        trap = undefined;
+        cut();
+        sprung();
+        return;
+      }
+      upstream.write(chunk);
+    });
     upstream.pipe(client);
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const listen = (port: number) => new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+  await listen(0);
   const address = server.address();
   if (address === null || typeof address === 'string') throw new Error('proxy has no port');
-  const dropAll = () => {
+
+  function cut(): void {
+    if (server.listening) server.close();
     for (const s of sockets) s.destroy();
-  };
+  }
+
   return {
     port: address.port,
-    cut() {
-      down = true;
-      dropAll();
-    },
-    restore() {
-      down = false;
+    cut,
+    cutWhenSent: (text) =>
+      new Promise((resolve) => {
+        trap = { text, sprung: resolve };
+      }),
+    async restore() {
+      if (!server.listening) await listen(address.port);
     },
     async close() {
-      dropAll();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      cut();
     },
   };
 }

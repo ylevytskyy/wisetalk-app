@@ -160,6 +160,28 @@ describe('DeliverySubscriber when SUBSCRIBE fails', () => {
     expect(handler).toHaveBeenCalledWith('hello');
   });
 
+  it('subscribes all channels again when the connection is ready, and retries when that fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const sub = new FakeValkey();
+      const subscriber = new DeliverySubscriber(sub as unknown as Valkey, sub as unknown as Valkey, {} as never);
+      await subscriber.subscribeMany([
+        { channel: 'mailbox:d1', handler: vi.fn() },
+        { channel: 'revoked:d1', handler: vi.fn() },
+      ]);
+      const subscribe = vi.spyOn(sub, 'subscribe').mockRejectedValueOnce(new Error('down'));
+      sub.emit('ready');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe.mock.calls).toEqual([['mailbox:d1', 'revoked:d1']]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a late failure does not remove a newer subscription to the same channel', async () => {
     const { sub, settle, subscriber } = pendingSubscribe();
     const gone = vi.fn();

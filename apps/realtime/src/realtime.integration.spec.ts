@@ -519,7 +519,7 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
     });
 
     afterEach(async () => {
-      proxy.restore();
+      await proxy.restore();
       await Promise.all(openClients.splice(0).map((c) => c.close().catch(() => undefined)));
       await app?.close();
       app = undefined;
@@ -600,13 +600,42 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
       await expectStillOpen(bob);
       expect(unhandled).toEqual([]);
 
-      proxy.restore();
+      await proxy.restore();
       await expectDelivery(bob, BOB_DEV);
       await expect
         .poll(async () => (await fetch(`${httpUrl}/ready`)).status, { timeout: 15_000 })
         .toBe(200);
       const again = await connected(ALICE, ALICE_DEV);
       await expectDelivery(again, ALICE_DEV);
+      expect(unhandled).toEqual([]);
+    });
+
+    it('signing in while the outage goes on ends with the same close, not with a request for a new token', async () => {
+      await app?.close();
+      const url = new URL(valkeyContainer.url);
+      url.hostname = '127.0.0.1';
+      url.port = String(proxy.port);
+      await grpcHost?.stop();
+      await startStack({ valkeyUrl: url.toString(), authTimeoutMs: 100 });
+      const client = track(new TestWsClient(wsUrl));
+      await client.open();
+      proxy.cut();
+      client.send({ type: 'auth', token: tokenFor(ALICE, ALICE_DEV) });
+      expect(await client.closed).toEqual({ code: WS_CLOSE_UNAVAILABLE, reason: 'UNAVAILABLE' });
+    });
+
+    it('subscribes again when Valkey drops a second time in the middle of resubscribing', async () => {
+      const bob = await connected(BOB, BOB_DEV);
+      proxy.cut();
+      const secondDrop = proxy.cutWhenSent('mailbox:');
+      await proxy.restore();
+      await secondDrop;
+      await new Promise((r) => setTimeout(r, 1_500));
+      expect(unhandled).toEqual([]);
+
+      await proxy.restore();
+      await expectDelivery(bob, BOB_DEV);
+      await expectStillOpen(bob);
       expect(unhandled).toEqual([]);
     });
 
@@ -627,7 +656,7 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
       for (let i = 0; i < 40; i++) {
         proxy.cut();
         await new Promise((r) => setTimeout(r, 5 + (i % 8) * 10));
-        proxy.restore();
+        await proxy.restore();
         await new Promise((r) => setTimeout(r, 40 + (i % 7) * 15));
       }
       await expectDelivery(bob, BOB_DEV);
