@@ -1098,6 +1098,78 @@ describe('AuthService local history', () => {
     expect(next.service.getState()).toMatchObject({ status: 'signedIn', accountId: 'acc-new', notices: [] });
   });
 
+  it('never leaves the earlier session beside a new Device of the same Account either', async () => {
+    const inner = memorySecrets(PRIMARY);
+    const besideDevice: Array<string | undefined> = [];
+    const { service } = setup({
+      secrets: { ...inner, set: async (key, value) => {
+        await inner.set(key, value);
+        if (key === 'device') besideDevice.push(inner.dump()[SECRET_KEYS.refreshToken]);
+      } },
+      api: { ...answer('acc-old'), refresh: async () => Promise.reject(new ApiError('NETWORK', 0)) },
+    });
+    await service.restore();
+
+    await signIn(service);
+
+    expect(besideDevice).toEqual([undefined]);
+  });
+
+  it('is not shown by a start that begins while a sign-in is being stored', async () => {
+    const inner = memorySecrets(PRIMARY);
+    const seen: string[] = [];
+    let begin: (() => void) | undefined;
+    let online = false;
+    const { service } = setup({
+      secrets: { ...inner, get: async (key) => {
+        if (key === 'history-owner') begin?.();
+        return inner.get(key);
+      } },
+      api: { ...answer('acc-new'), refresh: async () => (online ? session(9) : Promise.reject(new ApiError('NETWORK', 0))) },
+      wipeHistory: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        throw new Error('disk');
+      },
+    });
+    await service.restore();
+    online = true;
+    begin = () => {
+      begin = undefined;
+      void service.restore();
+    };
+    service.subscribe(() => seen.push(service.getState().status));
+
+    expect(await failure(signIn(service))).toBeDefined();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(seen).not.toContain('signedIn');
+  });
+
+  it('keeps the Device a sign-in stored while a pending wipe from the start was still running', async () => {
+    const inner = memorySecrets({ 'wipe-pending': '1' });
+    let endWipe: () => void = () => undefined;
+    const { service, wipes } = setup({
+      secrets: { ...inner, set: async (key, value) => {
+        await inner.set(key, value);
+        if (key !== 'device') return;
+        endWipe();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } },
+      api: answer('acc-new'),
+      wipeHistory: () => new Promise<void>((resolve) => (endWipe = resolve)),
+    });
+    const restoring = service.restore();
+    for (let i = 0; i < 100 && wipes.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+    const signingIn = signIn(service);
+    await restoring;
+    for (let i = 0; i < 100 && wipes.length === 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+    endWipe();
+    await signingIn;
+
+    expect(service.getState()).toMatchObject({ status: 'signedIn', accountId: 'acc-new' });
+    expect(inner.dump()['device']).toBeDefined();
+  });
+
   it('is not wiped under a new sign-in: that one waits for a wipe already running', async () => {
     let finish: () => void = () => undefined;
     const running = new Promise<void>((resolve) => (finish = resolve));

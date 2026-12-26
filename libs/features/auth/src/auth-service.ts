@@ -124,6 +124,8 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
   let wiping: Promise<void> | undefined;
   /** The local clean-up after a refused session. A sign-in waits for it, or it could remove what the sign-in stores. */
   let dropping: Promise<void> | undefined;
+  /** Above zero while a sign-in stores its Device. */
+  let storing = 0;
   /** Bumped when signup stores a new session. A refresh that began under an older one must not touch what signup wrote. */
   let sessionGeneration = 0;
 
@@ -222,18 +224,21 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
    * short is tried again at the next start, which signs in only once it is done.
    */
   async function storeDevice(record: DeviceRecord, refreshToken: string | undefined): Promise<void> {
-    await dropping?.catch(() => undefined);
-    const owner = (await secrets.get(HISTORY_OWNER_KEY)) ?? (await readJson<DeviceRecord>(DEVICE_KEY))?.accountId;
-    const foreign = owner !== record.accountId || (await secrets.get(WIPE_KEY)) !== null;
-    if (foreign) {
-      await secrets.set(WIPE_KEY, '1');
+    storing += 1;
+    try {
+      await dropping?.catch(() => undefined);
+      const owner = (await secrets.get(HISTORY_OWNER_KEY)) ?? (await readJson<DeviceRecord>(DEVICE_KEY))?.accountId;
+      const foreign = owner !== record.accountId || (await secrets.get(WIPE_KEY)) !== null;
+      if (foreign) await secrets.set(WIPE_KEY, '1');
       // First: an earlier session must never be found beside the new Device.
       await secrets.delete(SECRET_KEYS.refreshToken);
+      await secrets.set(DEVICE_KEY, JSON.stringify(record));
+      if (refreshToken !== undefined) await secrets.set(SECRET_KEYS.refreshToken, refreshToken);
+      if (foreign) await wipe();
+      await secrets.set(HISTORY_OWNER_KEY, record.accountId);
+    } finally {
+      storing -= 1;
     }
-    await secrets.set(DEVICE_KEY, JSON.stringify(record));
-    if (refreshToken !== undefined) await secrets.set(SECRET_KEYS.refreshToken, refreshToken);
-    if (foreign) await wipe();
-    await secrets.set(HISTORY_OWNER_KEY, record.accountId);
   }
 
   function takeSession(session: SessionBody): void {
@@ -300,7 +305,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         const generation = sessionGeneration;
         // A sign-in took over while this start was under way: the Device stored now is its own, and only it says when it is done.
         const overtaken = () => {
-          if (generation === sessionGeneration) return false;
+          if (generation === sessionGeneration && storing === 0) return false;
           if (state.status === 'loading') update({ status: 'signedOut' });
           return true;
         };
@@ -310,6 +315,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         try {
           // Nobody is signed in over a history that has to go: when it can not be wiped, the next call tries again.
           if ((await secrets.get(WIPE_KEY)) !== null) await wipe();
+          if (overtaken()) return;
           await refresh();
           if (overtaken()) return;
           const device = await readJson<DeviceRecord>(DEVICE_KEY);
