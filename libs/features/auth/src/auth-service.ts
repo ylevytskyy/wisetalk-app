@@ -225,7 +225,11 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
     await dropping?.catch(() => undefined);
     const owner = (await secrets.get(HISTORY_OWNER_KEY)) ?? (await readJson<DeviceRecord>(DEVICE_KEY))?.accountId;
     const foreign = owner !== record.accountId || (await secrets.get(WIPE_KEY)) !== null;
-    if (foreign) await secrets.set(WIPE_KEY, '1');
+    if (foreign) {
+      await secrets.set(WIPE_KEY, '1');
+      // First: an earlier session must never be found beside the new Device.
+      await secrets.delete(SECRET_KEYS.refreshToken);
+    }
     await secrets.set(DEVICE_KEY, JSON.stringify(record));
     if (refreshToken !== undefined) await secrets.set(SECRET_KEYS.refreshToken, refreshToken);
     if (foreign) await wipe();
@@ -293,6 +297,13 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
 
     restore() {
       restoring ??= (async () => {
+        const generation = sessionGeneration;
+        // A sign-in took over while this start was under way: the Device stored now is its own, and only it says when it is done.
+        const overtaken = () => {
+          if (generation === sessionGeneration) return false;
+          if (state.status === 'loading') update({ status: 'signedOut' });
+          return true;
+        };
         pinState = await readJson<PinState>(PIN_STATE_KEY);
         // Notices kept from an earlier start (a final read cannot be repeated) show at once, signed in or not.
         update({ notices: (await loadNoticeRecord()).items });
@@ -300,11 +311,12 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
           // Nobody is signed in over a history that has to go: when it can not be wiped, the next call tries again.
           if ((await secrets.get(WIPE_KEY)) !== null) await wipe();
           await refresh();
+          if (overtaken()) return;
           const device = await readJson<DeviceRecord>(DEVICE_KEY);
           if (device !== undefined) {
             try {
               const saved = await deps.mlsState.load();
-              if (saved !== null) {
+              if (saved !== null && generation === sessionGeneration) {
                 await deps.crypto.restoreDeviceState(
                   { publicKey: fromBase64(device.publicKey), secretKey: fromBase64(device.secretKey) },
                   saved,
@@ -314,6 +326,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
               // Best-effort hydrate: leave the person signed in; topUpKeys will try again when needed.
             }
           }
+          if (overtaken()) return;
           if (state.status !== 'signedIn') update({ status: 'signedIn', accountId: device?.accountId, deviceId: device?.deviceId });
         } catch (err) {
           // Refused or unreachable: the person signs in again. A refused token was already dropped by refresh().
@@ -349,16 +362,16 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         ...(pin === undefined ? {} : { pin }),
       });
       sessionGeneration += 1;
-      await storeDevice({ accountId, deviceId, publicKey: toBase64(keys.publicKey), secretKey: toBase64(keys.secretKey) }, session.refreshToken);
-      takeSession(session);
       try {
         // Notices kept from an earlier Device (maybe another Account's) are about that one, not this Device: forget them. Best effort:
-        // the server already holds this Device, so a failing write must not leave it without the token stored above.
+        // the server already holds this Device, so a failing write must not leave it without the token stored below.
         noticeRecord = { items: [], dismissed: (await loadNoticeRecord()).dismissed };
         await secrets.set(NOTICES_KEY, JSON.stringify(noticeRecord));
       } catch {
         // Kept Notices of the earlier Device may show again at the next start; that is news, not a gate.
       }
+      await storeDevice({ accountId, deviceId, publicKey: toBase64(keys.publicKey), secretKey: toBase64(keys.secretKey) }, session.refreshToken);
+      takeSession(session);
       pendingKeys = undefined;
       // The server accepted the PIN, so the Account has one: the person has no PIN to set, and a new `setPin` would be refused.
       if (pin !== undefined) await writePinState({ setAt: now() }).catch(() => undefined);
