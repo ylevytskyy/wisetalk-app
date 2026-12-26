@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
+import net from 'node:net';
 import type { INestApplication } from '@nestjs/common';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
@@ -501,6 +502,70 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
       pad: 'x'.repeat(1024 * 1024 + 1024),
     });
     expect((await alice.closed).code).toBe(1009);
+  });
+
+  /** Sends an upgrade request with an arbitrary target line, which no WebSocket client would send, and returns the answer. */
+  async function rawUpgrade(target: string, headers: string[] = []): Promise<string> {
+    const { port } = new URL(httpUrl);
+    return await new Promise((resolve, reject) => {
+      const socket = net.connect(Number(port), '127.0.0.1');
+      let answer = '';
+      socket.setTimeout(3_000, () => socket.destroy(new Error('no answer')));
+      socket.on('data', (chunk) => {
+        answer += chunk.toString();
+        if (answer.includes('\r\n\r\n')) socket.destroy();
+      });
+      socket.on('error', reject);
+      socket.on('close', () => resolve(answer.split('\r\n')[0]!));
+      socket.write(
+        [
+          `GET ${target} HTTP/1.1`,
+          'Host: localhost',
+          'Connection: Upgrade',
+          'Upgrade: websocket',
+          'Sec-WebSocket-Version: 13',
+          `Sec-WebSocket-Key: ${Buffer.from('the sample nonce').toString('base64')}`,
+          ...headers,
+          '\r\n',
+        ].join('\r\n'),
+      );
+    });
+  }
+
+  it.each(['//', 'http://', '//[', 'http://a:b/v1/ws'])('refuses an upgrade request for the unreadable address %s and keeps running', async (target) => {
+    await startStack();
+    const { token } = signer({ accountId: ALICE, deviceId: ALICE_DEV }, nowMs);
+    const alice = track(new TestWsClient(wsUrl, { authorization: `Bearer ${token}` }));
+    expect((await alice.nextFrame()).type).toBe('auth.ok');
+
+    expect(await rawUpgrade(target)).toBe('HTTP/1.1 400 Bad Request');
+
+    alice.send({ type: 'no.such.frame' });
+    expect(await alice.nextFrame()).toEqual({ type: 'error', code: 'UNKNOWN_FRAME_TYPE' });
+    expect(await rawUpgrade('/other')).toBe('HTTP/1.1 404 Not Found');
+    expect(await rawUpgrade('/v1/ws?x=1')).toBe('HTTP/1.1 101 Switching Protocols');
+  });
+
+  it('shuts down with connected clients, one of them silent, and marks them offline first', async () => {
+    await startStack();
+    const alice = track(new TestWsClient(wsUrl, { authorization: `Bearer ${signer({ accountId: ALICE, deviceId: ALICE_DEV }, nowMs).token}` }));
+    expect((await alice.nextFrame()).type).toBe('auth.ok');
+    const silent = track(new TestWsClient(wsUrl, { authorization: `Bearer ${signer({ accountId: BOB, deviceId: BOB_DEV }, nowMs).token}` }));
+    expect((await silent.nextFrame()).type).toBe('auth.ok');
+    silent.ws.pause();
+
+    const stopping = app!.close();
+    app = undefined;
+    const tooLong = new Promise((resolve) => setTimeout(() => resolve('still running after 8 s'), 8_000));
+    const outcome = await Promise.race([stopping.then(() => 'stopped'), tooLong]);
+    silent.ws.terminate();
+    expect(outcome).toBe('stopped');
+
+    expect(await alice.closed).toEqual({ code: 1001, reason: 'SHUTDOWN' });
+    for (const accountId of [ALICE, BOB]) {
+      expect(await pubValkey.scard(`presence:online:${accountId}`)).toBe(0);
+      expect(await pubValkey.get(lastSeenKey(accountId))).not.toBeNull();
+    }
   });
 
   describe('while Valkey is away', () => {
