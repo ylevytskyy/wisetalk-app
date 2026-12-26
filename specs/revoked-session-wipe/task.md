@@ -1,6 +1,6 @@
 # Task: revoked-session-wipe
 
-Status: open
+Status: done
 Template: full
 Lane: bug
 Modules: mobile
@@ -39,7 +39,7 @@ Messages kept on a device disappear when its session was revoked while the app w
 | D1 | Every case of R1-R3 and the existing sign-in, app route and device tests | `pnpm nx run-many -t test -p features-auth features-devices mobile --skip-nx-cache` | exit 0 | E3 |
 | D2 | In a browser with the real services: unlinked while closed, the store is empty on reopening; a session that ran out keeps it; another number empties it | `pnpm nx run mobile:multi-device-e2e --skip-nx-cache` | exit 0 | E4 |
 | D3 | Lint passes everywhere, types pass where they passed before | `pnpm nx run-many -t lint -p features-auth features-devices mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p features-auth --skip-nx-cache` | exit 0 | E5 |
-| D4 | All CI jobs on the pull request pass | `gh pr checks fix/revoked-session-wipe -R ylevytskyy/wisetalk-app` | exit 0 | O1 |
+| D4 | All CI jobs on the pull request pass | `gh pr checks fix/revoked-session-wipe -R ylevytskyy/wisetalk-app` | exit 0 | E8 |
 
 ## Checklists
 ### Before the first edit
@@ -55,11 +55,11 @@ Messages kept on a device disappear when its session was revoked while the app w
 
 ### Verify
 - [x] Security report lines recorded
-- [ ] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row
+- [x] Every criterion row points at an evidence row that ran its command
+- [x] Refute pass walked this file row by row
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
@@ -71,6 +71,7 @@ Messages kept on a device disappear when its session was revoked while the app w
 | E5 | `pnpm nx run-many -t lint -p features-auth features-devices mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p features-auth --skip-nx-cache` | EXEC | VERIFIED | `evidence/d3.log` | 10e0a1e |
 | E6 | `pnpm nx run mobile:multi-device-e2e --skip-nx-cache` | EXEC | RED | `evidence/red-other-account.log` | wipe before another account switched off: the next person sees the earlier message |
 | E7 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, dependencies SKIP (none changed), network SKIP (no new calls), permissions PASS; by hand: no new environment keys, no server access rule touched |
+| E8 | `gh pr checks fix/revoked-session-wipe -R ylevytskyy/wisetalk-app` | EXEC | VERIFIED | `evidence/d4.log` | the pull request at aa48e62 |
 
 ## Known limits
 - A linked device is wiped on any refused session, not only a revoked one: after 30 days unused, or when a renewed session was lost before it was saved. The server gives one answer for every reason. The history stays on the primary device, and linking again brings the last 30 days.
@@ -84,11 +85,11 @@ Messages kept on a device disappear when its session was revoked while the app w
 - iOS and Android were not run.
 
 ## Criteria changes
-- Task scope: D3 no longer asks for the type check of `mobile`, which fails on `main` with the same 32 errors, or of `features-devices`, which has none — awaiting the owner's acceptance
-- Task scope: a linked device is wiped on any refused session, and a history left by a session that ran out before this version is wiped at the next sign-in (Known limits 1 and 2) — awaiting the owner's acceptance
+- Task scope: D3 no longer asks for the type check of `mobile`, which fails on `main` with the same 32 errors, or of `features-devices`, which has none — user: "Приймаю" (2026-12-26)
+- Task scope: a linked device is wiped on any refused session, and a history left by a session that ran out before this version is wiped at the next sign-in (Known limits 1 and 2) — user: "Приймаю" (2026-12-26)
 
 ## Refute pass
-Not done yet.
+Refute pass: by independent · report: `evidence/refute.json` · the first pass rejected it (a failed wipe during sign-in left web half signed in; rules missing from the limits), the second rejected it (a slow start could sign the new account in before the wipe ended); all fixed, the third approved the code and named three narrow timings, fixed as well; the last approved code and record. It noted that a refusal arriving while the app is open now wipes too; the scope line means the older path for a revocation notice
 
 ## Open items and blockers
-- [ ] O1 CI, final review and the owner's acceptance of the changed criterion — needs: the pull request and the owner
+- [x] O1 the owner accepted both lines under Criteria changes on 2026-12-26
