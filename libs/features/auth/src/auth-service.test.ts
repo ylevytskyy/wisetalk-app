@@ -1023,17 +1023,33 @@ describe('AuthService local history', () => {
 
   it('keeps another Account out while it can not be wiped', async () => {
     let broken = true;
-    const { service, secrets } = setup({ ...NO_NOTICE, secrets: PRIMARY, api: answer('acc-new'), wipeHistory: async () => (broken ? Promise.reject(new Error('disk')) : undefined) });
+    const { service } = setup({ ...NO_NOTICE, secrets: PRIMARY, api: answer('acc-new'), wipeHistory: async () => (broken ? Promise.reject(new Error('disk')) : undefined) });
     await service.restore();
 
     expect(await failure(signIn(service))).toBeDefined();
     expect(service.getState().status).toBe('signedOut');
-    expect(secrets.dump()['device']).toBeUndefined();
-    expect(secrets.dump()[SECRET_KEYS.refreshToken]).toBeUndefined();
 
     broken = false;
     await signIn(service);
     expect(service.getState()).toMatchObject({ status: 'signedIn', accountId: 'acc-new' });
+  });
+
+  it.each([{ web: true }, { web: false }])('signs the new Account in at a later start, once the wipe its sign-in could not finish is done (web: $web)', async ({ web }) => {
+    const BROKEN = async () => Promise.reject(new Error('disk'));
+    const first = setup({ ...NO_NOTICE, web, secrets: PRIMARY, api: answer('acc-new'), wipeHistory: BROKEN });
+    await first.service.restore();
+    expect(await failure(signIn(first.service))).toBeDefined();
+
+    // The server keeps the new session alive, so a refresh succeeds from here on.
+    const second = setup({ web, secrets: first.secrets, wipeHistory: BROKEN });
+    await second.service.restore();
+    expect(second.service.getState().status).toBe('signedOut');
+    expect(second.calls.refresh).toEqual([]);
+
+    const third = setup({ web, secrets: first.secrets });
+    await third.service.restore();
+    expect(third.wipes).toHaveLength(1);
+    expect(third.service.getState()).toMatchObject({ status: 'signedIn', accountId: 'acc-new', deviceId: 'dev-new' });
   });
 
   it('is not wiped under a new sign-in: that one waits for a wipe already running', async () => {

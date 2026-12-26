@@ -216,16 +216,20 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
     if (revoked) await wipe().catch(() => undefined);
   }
 
-  /** Makes sure the history on this install is `accountId`'s own before a new session of it is stored; rejects when it can not. */
-  async function claimHistory(accountId: string): Promise<void> {
+  /**
+   * Stores a new session's Device. History that is not known to be this Account's own is wiped first; rejects when that fails.
+   * The server already holds the Device and web its cookie, so the Device is stored before the wipe: a wipe that fails or is cut
+   * short is tried again at the next start, which signs in only once it is done.
+   */
+  async function storeDevice(record: DeviceRecord, refreshToken: string | undefined): Promise<void> {
     await dropping?.catch(() => undefined);
     const owner = (await secrets.get(HISTORY_OWNER_KEY)) ?? (await readJson<DeviceRecord>(DEVICE_KEY))?.accountId;
-    if (owner !== accountId || (await secrets.get(WIPE_KEY)) !== null) {
-      await secrets.delete(SECRET_KEYS.refreshToken);
-      await secrets.delete(DEVICE_KEY);
-      await wipe();
-    }
-    await secrets.set(HISTORY_OWNER_KEY, accountId);
+    const foreign = owner !== record.accountId || (await secrets.get(WIPE_KEY)) !== null;
+    if (foreign) await secrets.set(WIPE_KEY, '1');
+    await secrets.set(DEVICE_KEY, JSON.stringify(record));
+    if (refreshToken !== undefined) await secrets.set(SECRET_KEYS.refreshToken, refreshToken);
+    if (foreign) await wipe();
+    await secrets.set(HISTORY_OWNER_KEY, record.accountId);
   }
 
   function takeSession(session: SessionBody): void {
@@ -290,10 +294,11 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
     restore() {
       restoring ??= (async () => {
         pinState = await readJson<PinState>(PIN_STATE_KEY);
-        if ((await secrets.get(WIPE_KEY)) !== null) await wipe().catch(() => undefined);
         // Notices kept from an earlier start (a final read cannot be repeated) show at once, signed in or not.
         update({ notices: (await loadNoticeRecord()).items });
         try {
+          // Nobody is signed in over a history that has to go: when it can not be wiped, the next call tries again.
+          if ((await secrets.get(WIPE_KEY)) !== null) await wipe();
           await refresh();
           const device = await readJson<DeviceRecord>(DEVICE_KEY);
           if (device !== undefined) {
@@ -344,10 +349,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         ...(pin === undefined ? {} : { pin }),
       });
       sessionGeneration += 1;
-      await claimHistory(accountId);
-      const record: DeviceRecord = { accountId, deviceId, publicKey: toBase64(keys.publicKey), secretKey: toBase64(keys.secretKey) };
-      await secrets.set(DEVICE_KEY, JSON.stringify(record));
-      if (session.refreshToken !== undefined) await secrets.set(SECRET_KEYS.refreshToken, session.refreshToken);
+      await storeDevice({ accountId, deviceId, publicKey: toBase64(keys.publicKey), secretKey: toBase64(keys.secretKey) }, session.refreshToken);
       takeSession(session);
       try {
         // Notices kept from an earlier Device (maybe another Account's) are about that one, not this Device: forget them. Best effort:
@@ -415,20 +417,10 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
 
     async adoptLinkedSession({ accountId, deviceId, session, keys }) {
       sessionGeneration += 1;
-      await claimHistory(accountId);
-      await secrets.set(
-        DEVICE_KEY,
-        JSON.stringify({
-          accountId,
-          deviceId,
-          publicKey: toBase64(keys.publicKey),
-          secretKey: toBase64(keys.secretKey),
-          linked: true,
-        } satisfies DeviceRecord),
+      await storeDevice(
+        { accountId, deviceId, publicKey: toBase64(keys.publicKey), secretKey: toBase64(keys.secretKey), linked: true },
+        deps.clientType === 'native' ? session.refreshToken : undefined,
       );
-      if (deps.clientType === 'native' && session.refreshToken !== undefined) {
-        await secrets.set(SECRET_KEYS.refreshToken, session.refreshToken);
-      }
       takeSession(session);
       pendingKeys = undefined;
       try {
