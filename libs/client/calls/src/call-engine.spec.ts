@@ -279,6 +279,28 @@ describe('CallEngine', () => {
       engine.dispose();
     });
 
+    it.each(['answer', 'start'] as const)('still says why it failed when the server reports the end first (%s)', async (kind) => {
+      const { realtime, callsApi, engine } = setup();
+      const id = kind === 'answer' ? 'call-in-1' : 'call-1';
+      const echo = async () =>
+        realtime.emit({ type: 'call.ended', callId: id, conversationId: 'conv-1', reason: 'completed' });
+      vi.mocked(callsApi.endCall).mockImplementation(echo);
+      vi.mocked(callsApi.cancelCall).mockImplementation(echo);
+      const broken = createFakeAdapter();
+      vi.mocked(broken.connect).mockRejectedValue(new Error('no microphone'));
+      (engine as unknown as { createAdapter: () => LiveKitAdapter }).createAdapter = () => broken;
+      if (kind === 'answer') {
+        realtime.emit(invite);
+        await expect(engine.acceptCall()).rejects.toThrow('UNKNOWN');
+        expect(callsApi.endCall).toHaveBeenCalled();
+      } else {
+        await expect(engine.startCall('conv-1', 'audio')).rejects.toThrow('UNKNOWN');
+        expect(callsApi.cancelCall).toHaveBeenCalled();
+      }
+      expect(engine.getSnapshot()).toMatchObject({ phase: 'ended', callId: id, errorCode: 'UNKNOWN' });
+      engine.dispose();
+    });
+
     it('is declined instead of answered when the answer was not sent yet', async () => {
       const realtime = createFakeRealtime();
       const callsApi = createMockCallsApi();

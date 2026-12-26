@@ -334,12 +334,13 @@ export class CallEngine {
       if (err instanceof ConnectSupersededError && !this.disposed) return;
       const code = this.mapErrorCode(err);
       if (this.attempt === attempt) this.pendingOutgoingMedia = null;
+      const failed = await this.failAttempt(attempt, code);
       try {
         await this.callsApi.cancelCall(token, started.callId);
       } catch {
         // Best-effort cancel if adapter connect failed after startCall succeeded.
       }
-      if (!(await this.failAttempt(attempt, code))) return;
+      if (!failed) return;
       throw new Error(code);
     }
   }
@@ -454,14 +455,15 @@ export class CallEngine {
       // enterActiveGroupCall has already ended the call.
       if (entering) throw err;
       const code = this.mapErrorCode(err);
-      if (joinedOnServer && accessToken !== null && (this.attempt === attempt || !this.isLiveIn(callId))) {
+      const failed = await this.failAttempt(attempt, code);
+      if (joinedOnServer && accessToken !== null && !this.isLiveIn(callId)) {
         try {
           await this.callsApi.leaveCall?.(accessToken, callId);
         } catch {
           // Best-effort rollback if adapter connect failed.
         }
       }
-      if (await this.failAttempt(attempt, code)) throw new Error(code);
+      if (failed) throw new Error(code);
     }
   }
 
@@ -683,10 +685,8 @@ export class CallEngine {
     } catch (err) {
       if (err instanceof ConnectSupersededError && !this.disposed) return;
       const code = this.mapErrorCode(err);
-      if (this.attempt === attempt) {
-        this.pendingInvite = null;
-        await this.teardownMedia();
-      }
+      if (this.attempt === attempt) this.pendingInvite = null;
+      const failed = await this.failAttempt(attempt, code);
       if (acceptedOnServer && accessToken !== null) {
         try {
           await this.callsApi.endCall(accessToken, invite.callId);
@@ -694,7 +694,7 @@ export class CallEngine {
           // Best-effort end if adapter connect failed after acceptCall succeeded.
         }
       }
-      if (await this.failAttempt(attempt, code)) throw new Error(code);
+      if (failed) throw new Error(code);
       return;
     }
 
@@ -922,12 +922,13 @@ export class CallEngine {
     } catch (err) {
       if (err instanceof ConnectSupersededError && !this.disposed) return;
       const code = this.mapErrorCode(err);
+      const failed = await this.failAttempt(attempt, code);
       try {
         await this.callsApi.leaveCall?.(params.token, params.callId);
       } catch {
         // Best-effort leave if LiveKit connect failed after StartCall/JoinCall succeeded.
       }
-      if (!(await this.failAttempt(attempt, code))) return;
+      if (!failed) return;
       throw new Error(code);
     }
 
@@ -1189,7 +1190,10 @@ export class CallEngine {
     return this.snapshot.callId === callId && this.snapshot.phase !== 'idle' && this.snapshot.phase !== 'ended';
   }
 
-  /** Ends a call that could not be connected. False, and nothing touched, when it was over already. */
+  /**
+   * Ends a failed call here, before the server is told: its own call.ended comes back ahead of the reply
+   * and would hide the reason. False, and nothing touched, when the call was over already.
+   */
   private async failAttempt(attempt: number, code: CallErrorCode): Promise<boolean> {
     if (this.attempt !== attempt) return false;
     await this.teardownMedia();
@@ -1319,28 +1323,17 @@ export class CallEngine {
   private async handleE2eeViolation(code: 'E2EE_REQUIRED'): Promise<void> {
     const callId = this.snapshot.callId;
     const isGroup = this.snapshot.callKind === 'group';
-    const attempt = this.attempt;
-    this.stopHeartbeat();
-    await this.teardownMedia();
-    if (callId) {
-      try {
-        const token = await this.getAccessToken();
-        if (isGroup) {
-          await this.callsApi.leaveCall?.(token, callId);
-        } else {
-          await this.callsApi.endCall(token, callId, { cause: 'e2ee_required' });
-        }
-      } catch {
-        // Best-effort cleanup after E2EE violation.
+    if (!(await this.failAttempt(this.attempt, code)) || !callId) return;
+    try {
+      const token = await this.getAccessToken();
+      if (isGroup) {
+        await this.callsApi.leaveCall?.(token, callId);
+      } else {
+        await this.callsApi.endCall(token, callId, { cause: 'e2ee_required' });
       }
+    } catch {
+      // Best-effort cleanup after E2EE violation.
     }
-    if (this.attempt !== attempt) return;
-    this.updateSnapshot({
-      ...this.snapshot,
-      phase: 'ended',
-      errorCode: code,
-      endedAtMs: this.now(),
-    });
   }
 
   private clearPendingSwitchTimer(): void {

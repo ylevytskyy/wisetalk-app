@@ -135,6 +135,34 @@ describe('CallEngine — Group Calls & MLS Epoch Rotation (M8 S3)', () => {
     expect(engine.getSnapshot().phase).toBe('ended');
   });
 
+  it.each(['connect', 'E2EE_REQUIRED'] as const)('says why the call failed when the server reports the end first (%s)', async (cause) => {
+    let onFrame: (frame: CallServerFrame) => void = () => undefined;
+    const callsApi = createFakeCallsApi();
+    vi.mocked(callsApi.leaveCall!).mockImplementation(async () => {
+      onFrame({ type: 'call.ended', callId: 'gcall-1', conversationId: 'group-1', reason: 'completed' });
+      return { callEnded: true, remainingParticipants: 0 };
+    });
+    const fake = createFakeAdapter();
+    if (cause === 'connect') vi.mocked(fake.adapter.connect).mockRejectedValue(new Error('no microphone'));
+    const engine = new CallEngine({
+      callsApi,
+      realtime: { addCallListener: (listener) => ((onFrame = listener), () => undefined) },
+      getAccessToken: async () => 'jwt',
+      exportCallKey: async () => ({ epoch: 5, keyBytes: new Uint8Array(32), keyHex: 'a'.repeat(64) }),
+      createAdapter: () => fake.adapter,
+    });
+    const joining = engine.joinGroupCall('group-1', 'gcall-1', 'audio');
+    if (cause === 'connect') await expect(joining).rejects.toThrow('UNKNOWN');
+    else {
+      await joining;
+      fake.getHandlers().onE2eeViolation?.('E2EE_REQUIRED');
+      await vi.waitFor(() => expect(callsApi.leaveCall).toHaveBeenCalled());
+    }
+    const errorCode = cause === 'connect' ? 'UNKNOWN' : cause;
+    await vi.waitFor(() => expect(engine.getSnapshot()).toMatchObject({ phase: 'ended', errorCode }));
+    engine.dispose();
+  });
+
   it('a late reply to leaving a connecting group call does not touch the next call', async () => {
     const callsApi = createFakeCallsApi();
     const engine = new CallEngine({
