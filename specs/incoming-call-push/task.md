@@ -40,11 +40,11 @@ A push about a call has the form the phone's call library reads, the app registe
 ## Done criteria
 | # | Check (what is observed) | Command or observation | Bar | Evidence |
 |---|---|---|---|---|
-| D1 | Bridge against the library's own JavaScript, engine, token registration, cancel task, and the existing app tests | `pnpm nx run-many -t test -p client-calls client-api mobile --skip-nx-cache` | exit 0 | O1 |
-| D2 | Push form, cancel targets, and a caller who is answered while the push service hangs | `pnpm nx run-many -t test -p svc-notifications svc-calls --skip-nx-cache` | exit 0 | O1 |
-| D3 | The iOS and Android bundles build and hold the call library | `cd apps/mobile && pnpm exec expo export --platform ios --platform android --no-bytecode --output-dir /tmp/wt-native-new && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/ios/*.js && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/android/*.js` | exit 0 | O1 |
-| D4 | Lint passes everywhere, types pass where they passed before | `pnpm nx run-many -t lint -p client-calls svc-notifications svc-calls mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p svc-notifications svc-calls --skip-nx-cache && pnpm nx run client-calls:build --skip-nx-cache` | exit 0 | O1 |
-| D5 | Calls in a browser against the real services still work | `pnpm nx run mobile:calls-e2e --skip-nx-cache` | exit 0 | O1 |
+| D1 | Bridge against the library's own JavaScript, engine, token registration, cancel task, and the existing app tests | `pnpm nx run-many -t test -p client-calls client-api mobile --skip-nx-cache` | exit 0 | E5 |
+| D2 | Push form, cancel targets, and a caller who is answered while the push service hangs | `pnpm nx run-many -t test -p svc-notifications svc-calls --skip-nx-cache` | exit 0 | E6 |
+| D3 | The iOS and Android bundles build and hold the call library | `cd apps/mobile && pnpm exec expo export --platform ios --platform android --no-bytecode --output-dir /tmp/wt-native-new && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/ios/*.js && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/android/*.js` | exit 0 | E7 |
+| D4 | Lint passes everywhere, types pass where they passed before | `pnpm nx run-many -t lint -p client-calls svc-notifications svc-calls mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p svc-notifications svc-calls --skip-nx-cache && pnpm nx run client-calls:build --skip-nx-cache` | exit 0 | E8 |
+| D5 | Calls in a browser against the real services still work | `pnpm nx run mobile:calls-e2e --skip-nx-cache` | exit 0 | E9 |
 | D6 | All CI jobs on the pull request pass | `gh pr checks fix/incoming-call-push -R ylevytskyy/wisetalk-app` | exit 0 | O1 |
 
 ## Checklists
@@ -56,11 +56,11 @@ A push about a call has the form the phone's call library reads, the app registe
 - [x] `scripts/check-task.sh` run once on this open file: criteria locked
 
 ### Build
-- [ ] Red seen on the unfixed code for the right reason
-- [ ] Green on the same commands
+- [x] Red seen on the unfixed code for the right reason
+- [x] Green on the same commands
 
 ### Verify
-- [ ] Security report lines recorded
+- [x] Security report lines recorded
 - [ ] Every criterion row points at an evidence row that ran its command
 - [ ] Refute pass walked this file row by row
 
@@ -70,9 +70,27 @@ A push about a call has the form the phone's call library reads, the app registe
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
+| E1 | `pnpm nx run-many -t test -p svc-notifications svc-calls --skip-nx-cache` | EXEC | RED | `evidence/red-server.log` | unfixed code: 5 new tests fail (push form, cancel to Apple, caller waits for the push) |
+| E2 | `cd apps/mobile && pnpm exec jest --selectProjects app --testPathPattern voip-red` | EXEC | RED | `evidence/red-app.log` | unfixed code: the bridge calls functions the library does not have and nothing in the app starts it; the temporary test was removed |
+| E3 | `pnpm nx run client-calls:test --skip-nx-cache` | EXEC | RED | `evidence/red-engine.log` | 961dd6a: after a hang-up or a mute while connecting the microphone starts |
+| E4 | `pnpm nx run client-calls:test --skip-nx-cache; cd apps/mobile && pnpm exec jest --selectProjects app --testPathPattern system-calls` | EXEC | RED | `evidence/red-review2.log` | 9ebd83f: a late reply of an ended call changes the next one; a hang-up inside connecting starts the microphone; an early mute is lost |
+| E5 | `pnpm nx run-many -t test -p client-calls client-api mobile --skip-nx-cache` | EXEC | VERIFIED | `evidence/d1.log` | 6086664 |
+| E6 | `pnpm nx run-many -t test -p svc-notifications svc-calls --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | 6086664 |
+| E7 | `cd apps/mobile && pnpm exec expo export --platform ios --platform android --no-bytecode --output-dir /tmp/wt-native-new && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/ios/*.js && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/android/*.js` | EXEC | VERIFIED | `evidence/d3.log` | 6086664 |
+| E8 | `pnpm nx run-many -t lint -p client-calls svc-notifications svc-calls mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p svc-notifications svc-calls --skip-nx-cache && pnpm nx run client-calls:build --skip-nx-cache` | EXEC | VERIFIED | `evidence/d4.log` | 6086664 |
+| E9 | `pnpm nx run mobile:calls-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d5.log` | 6086664 |
+| E10 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, dependencies SKIP (none changed), network SKIP (no approved layer named; by hand: requests go through client-api), permissions PASS; by hand: no new environment keys, no server access rule changed, pushes carry no names or numbers |
+
+## Known limits
+- Nothing was tried on a phone: push delivery, the order in which iOS starts the call audio, and the sound of calls the system screen does not show (outgoing ones) need a device and keys.
+- An iPhone that is locked when the push starts the closed app probably cannot read the saved sign-in: the system screen rings, but answering fails until the phone is unlocked. Changing how the sign-in is stored is a security decision of its own.
+- A decline pressed while the app's JavaScript does not run yet does not reach the server: the caller hears ringing until the call times out.
+- A closed app shows "WiseTalk Call", not the caller's name (ADR 0012).
+- A group too large for call pushes sends a plain notification instead, and iPhones do not register for those yet.
+- The type check of `mobile` fails on `main` with the same 32 errors.
 
 ## Criteria changes
-None.
+- Task scope: R3 does not hold for an iPhone that is locked when a push starts the closed app, nor for a decline pressed before the app's JavaScript runs (Known limits 2 and 3) — waits for the owner, O2
 
 ## Refute pass
 Refute pass: pending
@@ -81,4 +99,5 @@ Refute pass: pending
 Not from a ticket.
 
 ## Open items and blockers
-- [ ] O1 not built yet — needs: the build, from the author
+- [ ] O1 CI on the pull request — needs: a finished run, from GitHub
+- [ ] O2 the narrowed R3 under Criteria changes — needs: acceptance, from the owner
