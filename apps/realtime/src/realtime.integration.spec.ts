@@ -651,6 +651,16 @@ describe('realtime WebSocket gateway integration (Testcontainers Valkey + gRPC)'
       expect(unhandled).toEqual([]);
     });
 
+    it('an acknowledgement that fails is answered with an error and keeps the connection', async () => {
+      const alice = await connected(ALICE, ALICE_DEV);
+      await grpcHost?.stop();
+      grpcHost = undefined;
+      alice.send({ type: 'envelope.ack', envelopeIds: ['env-1'] });
+      expect(await alice.nextFrame()).toEqual({ type: 'error', code: 'ACK_FAILED' });
+      await expectStillOpen(alice);
+      expect(unhandled).toEqual([]);
+    });
+
     it('survives a Valkey connection that keeps dropping', async () => {
       const bob = await connected(BOB, BOB_DEV);
       for (let i = 0; i < 40; i++) {
