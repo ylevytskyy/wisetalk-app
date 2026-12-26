@@ -32,7 +32,7 @@ export class RealtimeModule {
       providers: [
         { provide: REALTIME_CONFIG, useValue: config },
         { provide: REALTIME_VALKEY, useFactory: () => createValkey(config.valkeyUrl) },
-        { provide: REALTIME_SUB_VALKEY, useFactory: () => createValkey(config.valkeyUrl) },
+        { provide: REALTIME_SUB_VALKEY, useFactory: () => createValkey(config.valkeyUrl, { autoResubscribe: false }) },
         ValkeyLifecycle,
         RealtimeMessagingClient,
         PrivacyService,
