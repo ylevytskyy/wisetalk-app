@@ -252,26 +252,23 @@ describe('NotificationsService over gRPC', () => {
     expect(apnsReceived[0]!.headers['apns-push-type']).toBe('voip');
     expect(apnsReceived[0]!.headers['apns-topic']).toBe('app.wisetalk.mobile.voip');
     expect(JSON.parse(apnsReceived[0]!.body)).toMatchObject({
-      type: 'callInvite',
-      callId: 'call-101',
-      conversationId: 'conv-202',
-      callType: 'video',
+      incomingCall: { serverCallId: 'call-101', hasVideo: true, metadata: { conversationId: 'conv-202', mlsEpoch: 4 } },
     });
 
     expect(fcmReceived).toHaveLength(1);
     const fcmMsg = JSON.parse(fcmReceived[0]!.body).message;
     expect(fcmMsg.android.priority).toBe('HIGH');
     expect(fcmMsg.notification).toBeUndefined();
-    expect(fcmMsg.data.type).toBe('callInvite');
-    expect(fcmMsg.data.callId).toBe('call-101');
+    expect(fcmMsg.data.messageType).toBe('incomingCall');
+    expect(JSON.parse(fcmMsg.data.incomingCall)).toMatchObject({ serverCallId: 'call-101', hasVideo: true });
 
     // ListCapturedPushes is disabled in live mode
     expect(
       await failure(callUnary((cb) => c.listCapturedPushes({ deviceId }, md(), cb))),
     ).toMatchObject({ code: grpc.status.FAILED_PRECONDITION, details: 'CAPTURE_DISABLED' });
 
-    // Now simulate APNs 410 Unregistered and FCM UNREGISTERED on CANCEL
-    apnsNextStatus = 410;
+    // Now simulate FCM UNREGISTERED on CANCEL. Apple gets no cancel: an iPhone must show a call for
+    // every call push, so this one would ring as "Invalid Call".
     fcmUnregistered = true;
     const cancelRes = await callUnary((cb) =>
       c.sendVoipPush(
@@ -291,7 +288,30 @@ describe('NotificationsService over gRPC', () => {
         cb,
       ),
     );
-    expect(cancelRes).toEqual({ deliveredCount: 0, prunedCount: 2 });
+    expect(cancelRes).toEqual({ deliveredCount: 0, prunedCount: 1 });
+    expect(apnsReceived).toHaveLength(1);
+
+    // An INVITE refused with APNs 410 removes the Apple token too.
+    apnsNextStatus = 410;
+    const secondInvite = await callUnary((cb) =>
+      c.sendVoipPush(
+        {
+          deviceId,
+          kind: VoipPushKind.VOIP_PUSH_KIND_INVITE,
+          callId: 'call-102',
+          conversationId: 'conv-202',
+          callType: VoipCallType.VOIP_CALL_TYPE_AUDIO,
+          roomName: 'wt-call-call-102',
+          livekitUrl: 'wss://lk.example.test',
+          livekitToken: 'ring-jwt',
+          mlsEpoch: 4,
+          expiresAtMs: 1_790_000_060_000,
+        },
+        md(),
+        cb,
+      ),
+    );
+    expect(secondInvite).toEqual({ deliveredCount: 0, prunedCount: 1 });
 
     // Verify stale rows were deleted from notifications.push_tokens
     const remaining = await pg.admin.query('SELECT count(*)::int AS cnt FROM notifications.push_tokens WHERE device_id = $1', [deviceId]);

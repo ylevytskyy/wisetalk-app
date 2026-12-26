@@ -233,6 +233,8 @@ export class CallsService {
   private readonly ringTimeoutMs: number;
   private readonly activeLockTtlMs: number;
   private readonly now: () => number;
+  /** Pushes still being sent, one chain per call and device. */
+  private readonly pushes = new Map<string, Promise<void>>();
 
   constructor(deps: CallsServiceDeps) {
     this.pool = deps.pool;
@@ -282,6 +284,27 @@ export class CallsService {
 
   private async publishSignal(deviceId: string, frame: Record<string, unknown>): Promise<void> {
     await this.valkey.publish(callSignalChannel(deviceId), JSON.stringify(frame));
+  }
+
+  /**
+   * Sends a push without making anyone wait for it: Apple or Google may answer after the caller's
+   * request has timed out. A failed push never affects the call. Pushes about one call reach a
+   * device in the order they were sent, so a cancel can not overtake the invite.
+   */
+  private dispatchPush(deviceId: string, callId: string, send: () => Promise<void>): void {
+    const key = `${callId}:${deviceId}`;
+    const attempt = async (): Promise<void> => {
+      try {
+        await send();
+      } catch {
+        // The call goes on over the open connection.
+      }
+    };
+    const previous = this.pushes.get(key);
+    const current = (previous === undefined ? attempt() : previous.then(attempt)).then(() => {
+      if (this.pushes.get(key) === current) this.pushes.delete(key);
+    });
+    this.pushes.set(key, current);
   }
 
   private async loadCall(callId: string): Promise<CallRow> {
@@ -391,21 +414,21 @@ export class CallsService {
           identity: calleeDeviceId,
           ttlSeconds: ringTtlSec,
         });
-        await Promise.allSettled([
-          this.publishSignal(calleeDeviceId, {
-            type: 'call.invite',
-            callId,
-            conversationId: input.conversationId,
-            callerDeviceId: input.callerDeviceId,
-            callerAccountId: input.callerAccountId,
-            callType: input.callType,
-            callKind: 'dm',
-            roomName,
-            livekitUrl: this.livekit.livekitUrl,
-            livekitToken: ringToken,
-            mlsEpoch: input.mlsEpoch,
-            expiresAtMs,
-          }),
+        const signalled = this.publishSignal(calleeDeviceId, {
+          type: 'call.invite',
+          callId,
+          conversationId: input.conversationId,
+          callerDeviceId: input.callerDeviceId,
+          callerAccountId: input.callerAccountId,
+          callType: input.callType,
+          callKind: 'dm',
+          roomName,
+          livekitUrl: this.livekit.livekitUrl,
+          livekitToken: ringToken,
+          mlsEpoch: input.mlsEpoch,
+          expiresAtMs,
+        });
+        this.dispatchPush(calleeDeviceId, callId, () =>
           this.notifications.sendVoipPush({
             deviceId: calleeDeviceId,
             kind: 'invite',
@@ -418,7 +441,8 @@ export class CallsService {
             mlsEpoch: input.mlsEpoch,
             expiresAtMs,
           }),
-        ]);
+        );
+        await signalled;
       }),
     );
 
@@ -541,6 +565,8 @@ export class CallsService {
                   mlsEpoch: effectiveEpoch,
                   expiresAtMs,
                 }),
+              );
+              this.dispatchPush(peer.deviceId, callId, () =>
                 this.notifications.sendVoipPush({
                   deviceId: peer.deviceId,
                   kind: 'invite',
@@ -561,19 +587,16 @@ export class CallsService {
       } else {
         await Promise.allSettled(
           peerMembers.map(async (peer) => {
-            const tasks: Promise<unknown>[] = [this.publishSignal(peer.deviceId, startedFrame)];
-            if (this.notifications.sendGroupCallAlertPush !== undefined) {
-              tasks.push(
-                this.notifications.sendGroupCallAlertPush({
-                  deviceId: peer.deviceId,
-                  callId,
-                  conversationId: input.conversationId,
-                  callType: input.callType,
-                  startedAtMs,
-                }),
-              );
-            }
-            await Promise.allSettled(tasks);
+            this.dispatchPush(peer.deviceId, callId, async () => {
+              await this.notifications.sendGroupCallAlertPush?.({
+                deviceId: peer.deviceId,
+                callId,
+                conversationId: input.conversationId,
+                callType: input.callType,
+                startedAtMs,
+              });
+            });
+            await this.publishSignal(peer.deviceId, startedFrame);
           }),
         );
       }
@@ -1018,6 +1041,19 @@ export class CallsService {
     });
 
     const otherCalleeDevices = updated.callee_device_ids.filter((d) => d !== deviceId);
+    // A device woken only by the push has no open connection, so it would keep ringing.
+    for (const otherDev of otherCalleeDevices) {
+      this.dispatchPush(otherDev, updated.call_id, () =>
+        this.notifications.sendVoipPush({
+          deviceId: otherDev,
+          kind: 'cancel',
+          callId: updated.call_id,
+          conversationId: updated.conversation_id,
+          callType: updated.call_type,
+          expiresAtMs: updated.expires_at.getTime(),
+        }),
+      );
+    }
     await Promise.allSettled([
       this.publishSignal(updated.caller_device_id, {
         type: 'call.accepted',
@@ -1416,7 +1452,7 @@ export class CallsService {
 
     if (sendVoipCancel) {
       for (const calleeDeviceId of row.callee_device_ids) {
-        tasks.push(
+        this.dispatchPush(calleeDeviceId, row.call_id, () =>
           this.notifications.sendVoipPush({
             deviceId: calleeDeviceId,
             kind: 'cancel',

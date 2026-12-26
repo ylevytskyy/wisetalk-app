@@ -1,5 +1,5 @@
 import { createCallsApi } from '@wisetalk/client-api';
-import { CallEngine, createLiveKitAdapter, type CallSnapshot } from '@wisetalk/client-calls';
+import { CallEngine, createLiveKitAdapter, type CallSnapshot, type VoipBridge } from '@wisetalk/client-calls';
 import { exportCallKey } from '@wisetalk/client-crypto';
 import type { RealtimeClient } from '@wisetalk/client-realtime';
 import { createSecretStore } from '@wisetalk/client-store';
@@ -77,27 +77,31 @@ function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
+/** How call requests reach the server from this device. */
+export function createCallsHttp(deviceId: string) {
+  const secrets = createSecretStore();
+  return {
+    baseUrl: resolveAuthBaseUrl({
+      platform: Platform.OS,
+      restBaseUrl: () => getEndpoints().restBaseUrl,
+      webApiOrigin: process.env.EXPO_PUBLIC_WEB_API_ORIGIN,
+      dev: __DEV__,
+    }),
+    clientType: Platform.OS === 'web' ? ('web' as const) : ('native' as const),
+    fingerprint: async () => (await secrets.get('install-id')) ?? deviceId,
+  };
+}
+
 export function createMobileCallEngine(params: {
   deviceId: string;
   getAccessToken: () => Promise<string>;
   realtime: RealtimeClient;
   chatEngine: ChatEngine;
+  systemCallFor?: VoipBridge['mediaFor'];
 }): CallEngine {
-  const baseUrl = resolveAuthBaseUrl({
-    platform: Platform.OS,
-    restBaseUrl: () => getEndpoints().restBaseUrl,
-    webApiOrigin: process.env.EXPO_PUBLIC_WEB_API_ORIGIN,
-    dev: __DEV__,
-  });
-  const secrets = createSecretStore();
-  const http = {
-    baseUrl,
-    clientType: Platform.OS === 'web' ? ('web' as const) : ('native' as const),
-    fingerprint: async () => (await secrets.get('install-id')) ?? params.deviceId,
-  };
-
   return new CallEngine({
-    callsApi: createCallsApi(http),
+    callsApi: createCallsApi(createCallsHttp(params.deviceId)),
+    systemCallFor: params.systemCallFor,
     realtime: params.realtime,
     deviceId: params.deviceId,
     getAccessToken: params.getAccessToken,

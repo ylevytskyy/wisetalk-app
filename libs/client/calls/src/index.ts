@@ -20,12 +20,15 @@ export type {
   LiveKitConnectParams,
   LocalTrackInfo,
   RemoteTrackInfo,
+  SystemCallMedia,
 } from './livekit-adapter';
-export { createVoipBridge } from './voip-bridge';
+export { createVoipBridge, endCancelledCall, registerVoipPushToken } from './voip-bridge';
 export type {
-  VoipAnsweredEvent,
+  PushTokenRegistrationDeps,
+  PushTokenSource,
+  SystemCallEndedReason,
+  SystemCallSession,
+  SystemCallsModule,
   VoipBridge,
-  VoipBridgeHandlers,
-  VoipCallActiveCheck,
-  VoipEndedEvent,
+  VoipBridgeDeps,
 } from './voip-bridge';

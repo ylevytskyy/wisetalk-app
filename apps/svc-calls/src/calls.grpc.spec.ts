@@ -3,7 +3,7 @@ import * as grpc from '@grpc/grpc-js';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { NestFactory } from '@nestjs/core';
 import type { INestApplicationContext } from '@nestjs/common';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   CallEndReason,
   CallsServiceClient,
@@ -187,7 +187,7 @@ describe('CallsService over gRPC', () => {
       ),
     );
     expect(started.state).toBe(CallState.CALL_STATE_RINGING);
-    expect(pushes).toHaveLength(1);
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
 
     await callUnary((cb) => c.markRinging({ callId: started.callId, accountId: bobAcc, deviceId: bobDev }, md(), cb));
     const accepted = await callUnary((cb) => c.acceptCall({ callId: started.callId, accountId: bobAcc, deviceId: bobDev }, md(), cb));

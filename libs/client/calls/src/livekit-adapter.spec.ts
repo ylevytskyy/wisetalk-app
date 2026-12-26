@@ -343,6 +343,62 @@ describe('LiveKitAdapter (native)', () => {
     expect(audioSession.stopAudioSession).toHaveBeenCalled();
   });
 
+  it('leaves the audio session to the system for a call it shows, and starts the microphone only after it is active', async () => {
+    const connectWith = async (activated: boolean, managesAudio: boolean) => {
+      const { room } = createFakeNativeRoom();
+      const order: string[] = [];
+      room.connect = vi.fn(async () => void order.push('connect'));
+      room.localParticipant.setMicrophoneEnabled = vi.fn(async () => void order.push('microphone'));
+      const adapter = createNativeLiveKitAdapter({
+        createRoom: () => room,
+        createKeyProvider: () => ({ setKey: vi.fn(async () => undefined) }),
+        audioSession: {
+          startAudioSession: async () => void order.push('own audio'),
+          stopAudioSession: async () => void order.push('own audio stopped'),
+        },
+      });
+      await adapter.connect({
+        url: 'ws://127.0.0.1:4105',
+        token: 'jwt-native',
+        keyHex: 'd'.repeat(64),
+        callType: 'audio',
+        systemCall: {
+          managesAudio,
+          activate: async () => {
+            order.push('activate');
+            return activated;
+          },
+        },
+      });
+      await adapter.disconnect();
+      return order;
+    };
+    expect(await connectWith(true, true)).toEqual(['connect', 'activate', 'microphone']);
+    expect(await connectWith(false, true)).toEqual(['connect', 'activate', 'own audio', 'microphone', 'own audio stopped']);
+    expect(await connectWith(true, false)).toEqual(['own audio', 'connect', 'activate', 'microphone', 'own audio stopped']);
+  });
+
+  it('does not start the microphone when the call is hung up while the system starts its audio', async () => {
+    const { room } = createFakeNativeRoom();
+    let activate: (ok: boolean) => void = () => undefined;
+    const adapter = createNativeLiveKitAdapter({
+      createRoom: () => room,
+      createKeyProvider: () => ({ setKey: vi.fn(async () => undefined) }),
+    });
+    const connecting = adapter.connect({
+      url: 'ws://127.0.0.1:4105',
+      token: 'jwt-native',
+      keyHex: 'd'.repeat(64),
+      callType: 'audio',
+      systemCall: { managesAudio: true, activate: () => new Promise((resolve) => (activate = resolve)) },
+    });
+    await vi.waitFor(() => expect(room.connect).toHaveBeenCalled());
+    await adapter.disconnect();
+    activate(true);
+    await connecting;
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+  });
+
   it('default wiring: new frame cryptors use the active call key index (initial index, then each switchCallKey)', async () => {
     const { room } = createFakeNativeRoom();
     class FakeKeyProvider {

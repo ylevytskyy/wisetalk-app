@@ -124,6 +124,48 @@ describe('CallEngine', () => {
     vi.useRealTimers();
   });
 
+  it('does not enter the room when the call is hung up while the answer is on its way', async () => {
+    const realtime = createFakeRealtime();
+    const adapter = createFakeAdapter();
+    const callsApi = createMockCallsApi();
+    let answer: () => void = () => undefined;
+    vi.mocked(callsApi.acceptCall).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = () =>
+            resolve({ callId: 'call-in-1', roomName: 'r', livekitUrl: 'ws://lk', livekitToken: 't', mlsEpoch: 5 });
+        }),
+    );
+    const engine = new CallEngine({
+      callsApi,
+      realtime,
+      getAccessToken: async () => 'tok-bob',
+      exportCallKey: async () => ({ epoch: 5, keyBytes: new Uint8Array(32), keyHex: 'a'.repeat(64) }),
+      createAdapter: () => adapter,
+    });
+    realtime.emit({
+      type: 'call.invite',
+      callId: 'call-in-1',
+      conversationId: 'conv-1',
+      callerDeviceId: 'dev-alice',
+      callerAccountId: 'acc-alice',
+      callType: 'audio',
+      roomName: 'r',
+      livekitUrl: 'ws://lk',
+      livekitToken: 't',
+      mlsEpoch: 5,
+      expiresAtMs: 50_000,
+    });
+    const accepting = engine.acceptCall();
+    await vi.waitFor(() => expect(callsApi.acceptCall).toHaveBeenCalled());
+    await engine.endCall();
+    answer();
+    await accepting;
+    expect(adapter.connect).not.toHaveBeenCalled();
+    expect(callsApi.endCall).toHaveBeenLastCalledWith('tok-bob', 'call-in-1');
+    expect(engine.getSnapshot().phase).toBe('ended');
+  });
+
   it('runs the full incoming call lifecycle (invite -> accept -> mute -> upgradeToVideo -> end) and emits completed event with positive durationMs', async () => {
     let clock = 10_000;
     const realtime = createFakeRealtime();

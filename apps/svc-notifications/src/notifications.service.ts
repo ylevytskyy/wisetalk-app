@@ -173,6 +173,9 @@ export class NotificationsService {
 
       const provider = this.selectProvider(target.tokenKind);
       if (provider === undefined) continue;
+      // iOS makes the app show a call for every VoIP push, so a cancel would ring as a new one.
+      // The woken app learns that the call ended from the server instead.
+      if (payload.type === 'callEnded' && provider === this.apnsProvider) continue;
 
       const result = await provider.send(target, payload);
       if (result.status === 'delivered') {

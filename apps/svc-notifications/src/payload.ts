@@ -31,6 +31,34 @@ export interface GroupCallAlertPushPayload {
 
 export type PushPayload = VoipPushPayload | GroupCallAlertPushPayload;
 
+/** What the phone shows until the app is unlocked: names never travel in a push (ADR 0012). */
+const GENERIC_CALLER_LABEL = 'WiseTalk Call';
+
+/**
+ * The incoming-call event `expo-callkit-telecom` parses on both platforms. Apple gets it under
+ * `incomingCall` in the push body, Google as a JSON string in the `incomingCall` data field.
+ * Everything the app needs to answer travels in `metadata`, which the library hands over untouched.
+ */
+export interface IncomingCallPushEvent {
+  /** Same for every copy of one call, so a repeated push does not ring twice. */
+  eventId: string;
+  serverCallId: string;
+  hasVideo: boolean;
+  caller: { id: string; displayName: string };
+  metadata: Omit<VoipPushPayload, 'type'>;
+}
+
+export function toIncomingCallPushEvent(payload: VoipPushPayload): IncomingCallPushEvent {
+  const { type: _type, ...metadata } = payload;
+  return {
+    eventId: payload.callId,
+    serverCallId: payload.callId,
+    hasVideo: payload.callType === 'video',
+    caller: { id: payload.conversationId, displayName: GENERIC_CALLER_LABEL },
+    metadata,
+  };
+}
+
 export interface BuildGroupCallAlertPushPayloadInput {
   callId: string;
   conversationId: string;

@@ -13,6 +13,7 @@ import type {
   LiveKitAdapter,
   LocalTrackInfo,
   RemoteTrackInfo,
+  SystemCallMedia,
 } from './livekit-adapter';
 
 /** Structural match for `@wisetalk/client-crypto`'s `CallKeyMaterial`. */
@@ -105,6 +106,8 @@ export interface CallEngineDeps {
   /** Optional single-shot mailbox drain when local MLS epoch is behind. */
   syncMailbox?: () => Promise<void>;
   createAdapter: () => LiveKitAdapter;
+  /** How the phone's own call screen takes part in this call, when it shows it. */
+  systemCallFor?: (callId: string) => SystemCallMedia | undefined;
   /** Emitted once per call when the call reaches a terminal outcome (completed/missed/declined/cancelled/busy). */
   onCallEvent?: (record: CallEventRecord) => void | Promise<void>;
   /** Current device ID (used to detect self-eviction in group calls). */
@@ -176,6 +179,7 @@ export class CallEngine {
   private readonly exportCallKey: (conversationId: string) => Promise<CallKeyMaterial>;
   private readonly syncMailbox?: () => Promise<void>;
   private readonly createAdapter: () => LiveKitAdapter;
+  private readonly systemCallFor?: (callId: string) => SystemCallMedia | undefined;
   private readonly onCallEvent?: (record: CallEventRecord) => void | Promise<void>;
   private readonly deviceId?: string;
   private readonly heartbeatIntervalMs: number;
@@ -203,6 +207,7 @@ export class CallEngine {
     this.exportCallKey = deps.exportCallKey;
     this.syncMailbox = deps.syncMailbox;
     this.createAdapter = deps.createAdapter;
+    this.systemCallFor = deps.systemCallFor;
     this.onCallEvent = deps.onCallEvent;
     this.deviceId = deps.deviceId;
     this.heartbeatIntervalMs = deps.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
@@ -235,6 +240,11 @@ export class CallEngine {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  /** Takes a call signal that came another way than the open connection, such as a push. */
+  receiveCallFrame(frame: CallServerFrame): void {
+    this.handleRealtimeFrame(frame);
   }
 
   /** Resets an `ended` call back to `idle` while preserving active group call banners. */
@@ -641,6 +651,11 @@ export class CallEngine {
       accessToken = await this.getAccessToken();
       const accepted = await this.callsApi.acceptCall(accessToken, invite.callId);
       acceptedOnServer = true;
+      // Hung up while the answer was on its way: do not enter the room any more.
+      if (this.disposed || !this.isConnecting(invite.callId)) {
+        await this.callsApi.endCall(accessToken, invite.callId).catch(() => undefined);
+        return;
+      }
 
       const keyIndex = 0;
       await this.connectAdapter(
@@ -928,14 +943,23 @@ export class CallEngine {
             startedAtMs: nextActive[frame.conversationId]?.startedAtMs ?? this.now(),
             participantCount: nextActive[frame.conversationId]?.participantCount ?? 1,
             participants: nextActive[frame.conversationId]?.participants ?? [
-              { accountId: frame.callerAccountId, deviceId: frame.callerDeviceId, joinedAtMs: this.now() },
+              ...(frame.callerDeviceId
+                ? [{ accountId: frame.callerAccountId, deviceId: frame.callerDeviceId, joinedAtMs: this.now() }]
+                : []),
             ],
           };
         }
 
         if (this.snapshot.phase !== 'idle' && this.snapshot.phase !== 'ended') {
-          if (isGroup) {
-            this.updateSnapshot({ ...this.snapshot, activeGroupCalls: nextActive });
+          // The same call can arrive by push first, and a push does not say who calls.
+          const namesCaller =
+            this.snapshot.callId === frame.callId && this.snapshot.peerDeviceId === null && frame.callerDeviceId !== '';
+          if (isGroup || namesCaller) {
+            this.updateSnapshot({
+              ...this.snapshot,
+              ...(namesCaller ? { peerAccountId: frame.callerAccountId, peerDeviceId: frame.callerDeviceId } : {}),
+              activeGroupCalls: nextActive,
+            });
           }
           return;
         }
@@ -948,8 +972,8 @@ export class CallEngine {
           callType: frame.callType,
           callKind: isGroup ? 'group' : 'dm',
           direction: 'incoming',
-          peerAccountId: frame.callerAccountId,
-          peerDeviceId: frame.callerDeviceId,
+          peerAccountId: frame.callerAccountId || null,
+          peerDeviceId: frame.callerDeviceId || null,
           cameraOff: frame.callType !== 'video',
           startedAtMs: this.now(),
         });
@@ -1144,6 +1168,10 @@ export class CallEngine {
     }
   }
 
+  private isConnecting(callId: string): boolean {
+    return this.snapshot.callId === callId && this.snapshot.phase === 'connecting';
+  }
+
   private async connectAdapter(
     url: string,
     token: string,
@@ -1221,7 +1249,8 @@ export class CallEngine {
     });
 
     try {
-      await adapter.connect({ url, token, keyHex, callType, keyIndex });
+      const systemCall = this.snapshot.callId === null ? undefined : this.systemCallFor?.(this.snapshot.callId);
+      await adapter.connect({ url, token, keyHex, callType, keyIndex, ...(systemCall ? { systemCall } : {}) });
     } catch (err) {
       if (this.adapter !== adapter) throw new ConnectSupersededError();
       throw err;
