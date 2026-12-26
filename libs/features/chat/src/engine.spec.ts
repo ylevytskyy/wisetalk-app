@@ -638,7 +638,10 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
     }
   });
 
-  async function setupPair(backend: InMemoryBackend, opts?: { typingTtlMs?: number }) {
+  async function setupPair(
+    backend: InMemoryBackend,
+    opts?: { typingTtlMs?: number; welcomeRetryMs?: number; isGroupConversation?: () => Promise<boolean | undefined> },
+  ) {
     const aliceWasm = await createRealWasmDevice();
     const bobWasm = await createRealWasmDevice();
     backend.keyPackages.set('dev-alice', aliceWasm.keyPackage);
@@ -668,7 +671,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       messageStore: bobStore,
       mlsStateStore: createMemoryMlsStateStore(),
       crypto: bobWasm.crypto,
-      typingTtlMs: opts?.typingTtlMs,
+      ...opts,
     });
     enginesToStop.push(alice, bob);
     return { alice, bob, aliceStore, bobStore };
@@ -949,6 +952,29 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
 
       await t.aliceWritesInGroup('Live');
       await waitFor(() => (t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).some((m) => m.body === 'Live'));
+    });
+
+    it('opens a held direct chat as a direct chat with its messages in order once the server answers', async () => {
+      const backend = new InMemoryBackend();
+      let answer: boolean | undefined;
+      const { alice, bob } = await setupPair(backend, { isGroupConversation: async () => answer, welcomeRetryMs: 60_000 });
+      await alice.start();
+      await bob.start();
+      await waitFor(() => bob.getSnapshot().connectionState === 'connected');
+
+      const conv = await alice.startOrGetConversation('acc-bob', 'dev-bob');
+      await alice.sendText(conv.conversationId, 'First');
+      await alice.sendText(conv.conversationId, 'Second');
+      await bob.drainMailbox();
+      expect(bob.getSnapshot().conversations).toEqual([]);
+      expect(backend.getMailboxCount('dev-bob')).toBe(3);
+
+      answer = false;
+      await bob.drainMailbox();
+      expect(bob.getSnapshot().conversations).toHaveLength(1);
+      expect(bob.getSnapshot().conversations[0]?.kind).not.toBe('group');
+      expect((bob.getSnapshot().messagesByConversation[conv.conversationId] ?? []).map((m) => m.body)).toEqual(['First', 'Second']);
+      expect(backend.getMailboxCount('dev-bob')).toBe(0);
     });
 
     it('stops asking once the engine is stopped', async () => {

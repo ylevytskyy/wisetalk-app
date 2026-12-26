@@ -16,7 +16,7 @@ const PHONE_ALICE = '+380507711001';
 const PHONE_BOB = '+380507711002';
 const PHONE_UNREGISTERED = '+380507711099';
 
-const SERVICE_LOGS = ['svc-identity.log', 'svc-keys.log', 'svc-contacts.log', 'svc-messaging.log', 'realtime.log', 'edge.log'];
+const SERVICE_LOGS = ['svc-identity.log', 'svc-keys.log', 'svc-contacts.log', 'svc-messaging.log', 'svc-groups.log', 'realtime.log', 'edge.log'];
 
 const db = () => createE2eAdminPool(process.env['CHAT_E2E_ADMIN_DB_URL']);
 
