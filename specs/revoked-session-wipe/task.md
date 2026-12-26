@@ -66,9 +66,9 @@ Messages kept on a device disappear when its session was revoked while the app w
 |---|---|---|---|---|---|
 | E1 | `cd libs/features/auth && pnpm exec jest --forceExit src/auth-service.test.ts` | EXEC | RED | `evidence/red-tests.log` | unfixed code: 10 new tests fail, 58 pass |
 | E2 | `pnpm nx run mobile:multi-device-e2e --skip-nx-cache` | EXEC | RED | `evidence/red-browser.log` | unfixed code: 5 records stay for 15 s after reopening |
-| E3 | `pnpm nx run-many -t test -p features-auth features-devices mobile --skip-nx-cache` | EXEC | VERIFIED | `evidence/d1.log` | 82fca4a |
-| E4 | `pnpm nx run mobile:multi-device-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | 82fca4a |
-| E5 | `pnpm nx run-many -t lint -p features-auth features-devices mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p features-auth --skip-nx-cache` | EXEC | VERIFIED | `evidence/d3.log` | 82fca4a |
+| E3 | `pnpm nx run-many -t test -p features-auth features-devices mobile --skip-nx-cache` | EXEC | VERIFIED | `evidence/d1.log` | 10e0a1e |
+| E4 | `pnpm nx run mobile:multi-device-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | 10e0a1e |
+| E5 | `pnpm nx run-many -t lint -p features-auth features-devices mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p features-auth --skip-nx-cache` | EXEC | VERIFIED | `evidence/d3.log` | 10e0a1e |
 | E6 | `pnpm nx run mobile:multi-device-e2e --skip-nx-cache` | EXEC | RED | `evidence/red-other-account.log` | wipe before another account switched off: the next person sees the earlier message |
 | E7 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, dependencies SKIP (none changed), network SKIP (no new calls), permissions PASS; by hand: no new environment keys, no server access rule touched |
 
