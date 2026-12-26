@@ -182,6 +182,17 @@ describe('DeliverySubscriber when SUBSCRIBE fails', () => {
     }
   });
 
+  it('subscribes every channel again when there are more than one batch', async () => {
+    const sub = new FakeValkey();
+    const subscriber = new DeliverySubscriber(sub as unknown as Valkey, sub as unknown as Valkey, {} as never);
+    const channels = Array.from({ length: 2_500 }, (_, i) => `mailbox:d${i}`);
+    await subscriber.subscribeMany(channels.map((channel) => ({ channel, handler: vi.fn() })));
+    sub.subscribeCalls = [];
+    sub.emit('ready');
+    expect(sub.subscribeCalls.map((c) => c.length)).toEqual([1_000, 1_000, 500]);
+    expect(sub.subscribeCalls.flat()).toEqual(channels);
+  });
+
   it('a late failure does not remove a newer subscription to the same channel', async () => {
     const { sub, settle, subscriber } = pendingSubscribe();
     const gone = vi.fn();
