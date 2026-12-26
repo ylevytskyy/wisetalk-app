@@ -24,6 +24,7 @@ const SERVICE_LOG_PATHS: readonly string[] = process.env['GROUPS_E2E_SERVICE_LOG
 
 const PHONE_ALICE = '+380509911001';
 const PHONE_BOB = '+380509911002';
+const PHONE_CAROL = '+380509911003';
 
 const MSG_HISTORY = 'M9_DM_HISTORY_SECRET_9001';
 const MSG_LIVE_BOB = 'M9_LIVE_FROM_BOB_9002';
@@ -122,6 +123,27 @@ async function sendTextMessage(page: Page, text: string): Promise<void> {
   await composer.getByRole('textbox', { name: 'Message' }).fill(text);
   await composer.getByRole('button', { name: 'Send' }).click();
   await expect(page.getByTestId('chat-messages').getByText(text)).toBeVisible({ timeout: 20_000 });
+}
+
+/** How many records the app keeps in the message store of this browser profile. */
+async function storedRecords(page: Page): Promise<number> {
+  return await page.evaluate(
+    async () =>
+      await new Promise<number>((resolve, reject) => {
+        const open = indexedDB.open('wisetalk-messages');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction(['conversations', 'messages'], 'readonly');
+          const counts = [tx.objectStore('conversations').count(), tx.objectStore('messages').count()];
+          tx.oncomplete = () => {
+            db.close();
+            resolve(counts.reduce((sum, c) => sum + c.result, 0));
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+      }),
+  );
 }
 
 test('M9 Multi-device: QR linking, 30-day E2EE history transfer, >=768px split-pane, live sync, and instant unlink revocation', async ({
@@ -260,7 +282,53 @@ test('M9 Multi-device: QR linking, 30-day E2EE history transfer, >=768px split-p
     );
     expect(Number(mailboxAfter[0]!.c)).toBe(0);
 
-    // 8. Zero-plaintext leak check across Postgres and all 10 service logs.
+    // 8. Revoked while closed: a second Linked Web gets the history, is closed, unlinked, and has none of it when opened again.
+    await alice.page.getByTestId('nav-settings').click();
+    await alice.page.getByTestId('open-linked-devices-button').click();
+    await linkedPage.getByTestId('open-link-device-button').click();
+    await expect(linkedPage.getByTestId('link-code-value')).toBeVisible({ timeout: 10_000 });
+    const secondUri = ((await linkedPage.getByTestId('link-code-value').textContent()) ?? '').trim();
+    await alice.page.getByTestId('link-uri-input').fill(secondUri);
+    await alice.page.getByTestId('approve-link-button').click();
+    await expect(linkedPage.getByText(MSG_POST_UNLINK).first()).toBeVisible({ timeout: 30_000 });
+    expect(await storedRecords(linkedPage)).toBeGreaterThan(0);
+    const { rows: secondRows } = await pool.query<{ id: string }>(
+      'select id from identity.devices where account_id = $1 and slot > 0 and revoked_at is null',
+      [alice.accountId],
+    );
+    expect(secondRows).toHaveLength(1);
+    const secondDeviceId = secondRows[0]!.id;
+
+    await linkedPage.close();
+    await expect(alice.page.getByTestId(`device-item-${secondDeviceId}-unlink`)).toBeVisible({ timeout: 15_000 });
+    await alice.page.getByTestId(`device-item-${secondDeviceId}-unlink`).click();
+    await expect
+      .poll(async () => (await pool.query('select 1 from identity.devices where id = $1 and revoked_at is not null', [secondDeviceId])).rowCount, { timeout: 15_000 })
+      .toBe(1);
+
+    const reopened = await linkedCtx.newPage();
+    await reopened.goto(`${BASE}/`);
+    await expect(reopened.getByTestId('phone-input')).toBeVisible({ timeout: 20_000 });
+    await expect.poll(async () => await storedRecords(reopened), { timeout: 15_000 }).toBe(0);
+
+    // 9. Bob's session only runs out: his history stays, until another person signs in in the same browser.
+    await bob.page.goto('about:blank');
+    await pool.query('update identity.refresh_tokens set revoked_at = now() where device_id = $1', [bob.deviceId]);
+    await bob.page.goto(`${BASE}/`);
+    await expect(bob.page.getByTestId('phone-input')).toBeVisible({ timeout: 20_000 });
+    expect(await storedRecords(bob.page)).toBeGreaterThan(0);
+    await bob.page.getByTestId('phone-input').fill(PHONE_CAROL);
+    await bob.page.getByTestId('phone-submit').click();
+    await expect(bob.page.getByTestId('code-screen')).toBeVisible();
+    await bob.page.getByTestId('code-input').fill(await readOtpCode(request, PHONE_CAROL));
+    await bob.page.getByTestId('code-submit').click();
+    await expect(bob.page.getByTestId('pin-skip')).toBeVisible();
+    await bob.page.getByTestId('pin-skip').click();
+    await expect(bob.page.getByTestId('home-screen')).toBeVisible();
+    await expect(bob.page.getByText(MSG_POST_UNLINK)).toHaveCount(0);
+    expect(await storedRecords(bob.page)).toBe(0);
+
+    // 10. Zero-plaintext leak check across Postgres and all 10 service logs.
     const sentinels = [MSG_HISTORY, MSG_LIVE_BOB, MSG_REPLY_LINKED, MSG_POST_UNLINK];
     const { rows: mailPayloads } = await pool.query<{ payload: Buffer }>('select payload from messaging.mailbox');
     for (const row of mailPayloads) {

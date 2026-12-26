@@ -49,6 +49,7 @@ To deliver M9 (Multi-device + web + history transfer) and Foundation DoD #4 with
   - `svc-notifications` deletes registered push tokens for `device_id`.
 - Primary commits an MLS `Remove` for the revoked device's leaf across all active DMs and Groups (both when Primary initiates unlink and upon receiving `device.revoked` after a Linked Device self-logs-out; `svc-groups.RemoveOwnDevice` verifies ownership via `svc-messaging.ListConversationMembers` so already-revoked devices can still be cleanly removed from MLS).
 - On receiving `auth.revoked` (suppressing WS reconnect) or `401 DEVICE_REVOKED`, the Linked Device calls `AuthService.clearSession()` and wipes `SecretStore`, `MlsStateStore.clear()`, `MessageStore`, and `MediaCache`, then navigates to `(auth)/phone`.
+- A device revoked while the app was closed learns it from a refused session at the next start. The refusal looks the same for every reason (ADR 0009), so a Linked Device wipes the same stores on any refused session: it cannot sign in again without being linked again. A Primary Device wipes when it could read its final Notices, which only a re-registration allows; otherwise its history stays, because it may be the only copy, and is wiped before another Account signs in on that install.
 
 ### 5. Responsive Web & Tablet layout (`>= 768px`)
 - Enable `supportsTablet: true` in `apps/mobile/app.json`.

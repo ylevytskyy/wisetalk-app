@@ -68,6 +68,7 @@ function setupSignedInAuth() {
         delete: async (k) => void store.delete(k),
       },
       mlsState: { save: async () => undefined, load: async () => null },
+      wipeHistory: async () => undefined,
       generateDevice: async () => ({ publicKey: new Uint8Array(32).fill(1), secretKey: new Uint8Array(32).fill(2) }),
       deviceName: 'WiseTalk test',
       clientType: 'native',

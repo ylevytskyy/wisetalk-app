@@ -10,6 +10,10 @@ import { registerDevice, topUpKeyPackages, type KeyCrypto } from './register-dev
 const DEVICE_KEY = 'device';
 const PIN_STATE_KEY = 'pin-state';
 const NOTICES_KEY = 'notices';
+/** The Account whose history this install holds. Outlives the session, so the next sign-in knows whether the history is its own. */
+const HISTORY_OWNER_KEY = 'history-owner';
+/** Set while the local history has to go; still there at the next start when the wipe failed or the app was closed. */
+const WIPE_KEY = 'wipe-pending';
 /** Dismissed Notice ids are remembered so a Notice the server lists again stays gone; the oldest are forgotten past this many. */
 const MAX_DISMISSED = 200;
 /** Refresh an access token that expires within this many ms before using it. */
@@ -76,6 +80,8 @@ export interface AuthServiceDeps {
   crypto: KeyCrypto;
   secrets: SecretStore;
   mlsState: MlsStateStore;
+  /** Removes every message and media file kept on this install; rejects when it could not. */
+  wipeHistory: () => Promise<void>;
   generateDevice: () => Promise<DeviceKeys>;
   deviceName: string;
   /** Web keeps its refresh token in a cookie, so nothing is stored for it. */
@@ -97,6 +103,8 @@ interface DeviceRecord {
   publicKey: string;
   /** Raw Ed25519 secret seed, standard base64: only ever held in the SecretStore. */
   secretKey: string;
+  /** A Linked Device (ADR 0015); absent on the Primary Device. */
+  linked?: true;
 }
 
 export function createAuthService(deps: AuthServiceDeps): AuthService {
@@ -113,6 +121,9 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
   let refreshing: Promise<void> | undefined;
   let toppingUp: Promise<void> | undefined;
   let noticeRecord: NoticeRecord | undefined;
+  let wiping: Promise<void> | undefined;
+  /** The local clean-up after a refused session. A sign-in waits for it, or it could remove what the sign-in stores. */
+  let dropping: Promise<void> | undefined;
   /** Bumped when signup stores a new session. A refresh that began under an older one must not touch what signup wrote. */
   let sessionGeneration = 0;
 
@@ -154,18 +165,67 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
   /**
    * A refresh token the server refused may belong to a Device a re-registration revoked. Present it once to read the Notice that
    * says so (ADR 0009). Native holds the token; web's cookie carries it, and a web install is worth asking for only if it had a Device.
-   * Resolves true when the question is settled (answered or refused: the token is dead either way), false when the server could not
-   * be reached, so the caller keeps what is needed to ask again at the next start.
+   * `read`: the server answers only a Device that a completed re-registration revoked. `refused`: the token is dead for another
+   * reason, which the server does not tell. `unreachable`: ask again at the next start.
    */
-  async function readFinalNotices(token: string | null): Promise<boolean> {
-    const hadDevice = (await secrets.get(DEVICE_KEY)) !== null;
-    if (deps.clientType === 'web' ? !hadDevice : token === null) return true;
+  async function readFinalNotices(token: string | null, hadDevice: boolean): Promise<'read' | 'refused' | 'unreachable'> {
+    if (deps.clientType === 'web' ? !hadDevice : token === null) return 'refused';
+    let found: Notice[];
     try {
-      await rememberNotices(await deps.notices.readFinal(token ?? undefined));
-      return true;
+      found = await deps.notices.readFinal(token ?? undefined);
     } catch (err) {
-      return err instanceof ApiError && err.code === 'INVALID_REFRESH';
+      return err instanceof ApiError && err.code === 'INVALID_REFRESH' ? 'refused' : 'unreachable';
     }
+    // The answer comes once; a failing write must not hide what it says about the Device.
+    await rememberNotices(found).catch(() => undefined);
+    return 'read';
+  }
+
+  /** Removes the local history and the MLS state. The marker is set first, so an interrupted wipe is finished at the next start. */
+  function wipe(): Promise<void> {
+    wiping ??= (async () => {
+      try {
+        await secrets.set(WIPE_KEY, '1');
+        await secrets.delete(HISTORY_OWNER_KEY);
+        await deps.mlsState.clear?.();
+        await deps.wipeHistory();
+        await secrets.delete(WIPE_KEY);
+      } finally {
+        wiping = undefined;
+      }
+    })();
+    return wiping;
+  }
+
+  /**
+   * Forgets the Device of a refused session, and its history when the Device was revoked. The server gives every refusal the same
+   * answer (ADR 0009), so that is known only for a Primary Device that could read its final Notices. A Linked Device is wiped on
+   * any refusal: it can not come back without being linked again, and then gets recent history from the Primary Device. The
+   * history of a Primary Device whose session just ran out has no other copy, so it waits for the same Account to sign in.
+   */
+  async function dropDevice(device: DeviceRecord | undefined, revoked: boolean): Promise<void> {
+    if (revoked) {
+      await secrets.set(WIPE_KEY, '1');
+      // Off the signed-in screens first: their engines would write to the stores again.
+      if (state.status === 'signedIn') update({ status: 'signedOut', accountId: undefined, deviceId: undefined });
+    } else if (device !== undefined) {
+      await secrets.set(HISTORY_OWNER_KEY, device.accountId);
+    }
+    await secrets.delete(SECRET_KEYS.refreshToken);
+    await secrets.delete(DEVICE_KEY);
+    if (revoked) await wipe().catch(() => undefined);
+  }
+
+  /** Makes sure the history on this install is `accountId`'s own before a new session of it is stored; rejects when it can not. */
+  async function claimHistory(accountId: string): Promise<void> {
+    await dropping?.catch(() => undefined);
+    const owner = (await secrets.get(HISTORY_OWNER_KEY)) ?? (await readJson<DeviceRecord>(DEVICE_KEY))?.accountId;
+    if (owner !== accountId || (await secrets.get(WIPE_KEY)) !== null) {
+      await secrets.delete(SECRET_KEYS.refreshToken);
+      await secrets.delete(DEVICE_KEY);
+      await wipe();
+    }
+    await secrets.set(HISTORY_OWNER_KEY, accountId);
   }
 
   function takeSession(session: SessionBody): void {
@@ -193,9 +253,14 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         if (err instanceof ApiError && err.code === 'INVALID_REFRESH') {
           access = undefined;
           // Once: after the final read the token and the dead Device are dropped, so the next start asks for nothing.
-          if (await readFinalNotices(token ?? null)) {
-            await secrets.delete(SECRET_KEYS.refreshToken);
-            await secrets.delete(DEVICE_KEY);
+          const device = await readJson<DeviceRecord>(DEVICE_KEY);
+          const final = await readFinalNotices(token ?? null, device !== undefined);
+          const revoked = final === 'read' || device?.linked === true;
+          if (generation === sessionGeneration && (revoked || final === 'refused')) {
+            dropping = dropDevice(device, revoked).finally(() => {
+              dropping = undefined;
+            });
+            await dropping;
           }
         }
         throw err;
@@ -225,6 +290,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
     restore() {
       restoring ??= (async () => {
         pinState = await readJson<PinState>(PIN_STATE_KEY);
+        if ((await secrets.get(WIPE_KEY)) !== null) await wipe().catch(() => undefined);
         // Notices kept from an earlier start (a final read cannot be repeated) show at once, signed in or not.
         update({ notices: (await loadNoticeRecord()).items });
         try {
@@ -278,6 +344,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         ...(pin === undefined ? {} : { pin }),
       });
       sessionGeneration += 1;
+      await claimHistory(accountId);
       const record: DeviceRecord = { accountId, deviceId, publicKey: toBase64(keys.publicKey), secretKey: toBase64(keys.secretKey) };
       await secrets.set(DEVICE_KEY, JSON.stringify(record));
       if (session.refreshToken !== undefined) await secrets.set(SECRET_KEYS.refreshToken, session.refreshToken);
@@ -348,6 +415,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
 
     async adoptLinkedSession({ accountId, deviceId, session, keys }) {
       sessionGeneration += 1;
+      await claimHistory(accountId);
       await secrets.set(
         DEVICE_KEY,
         JSON.stringify({
@@ -355,6 +423,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
           deviceId,
           publicKey: toBase64(keys.publicKey),
           secretKey: toBase64(keys.secretKey),
+          linked: true,
         } satisfies DeviceRecord),
       );
       if (deps.clientType === 'native' && session.refreshToken !== undefined) {
@@ -388,6 +457,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         secrets.delete(SECRET_KEYS.refreshToken),
         secrets.delete(PIN_STATE_KEY),
         secrets.delete(NOTICES_KEY),
+        secrets.delete(HISTORY_OWNER_KEY),
         deps.mlsState.clear?.(),
       ]);
       update({ status: 'signedOut', pendingPhone: undefined, accountId: undefined, deviceId: undefined, notices: [] });

@@ -11,6 +11,8 @@ export interface AuthConfig {
   clientType: 'web' | 'native';
   /** Shown to the person later in the Device list; not a secret. */
   deviceName: string;
+  /** Removes every message and media file kept on this install; rejects when it could not. */
+  wipeHistory: () => Promise<void>;
 }
 
 let config: AuthConfig | undefined;
@@ -32,7 +34,7 @@ export function overrideAuthService(next: AuthService | undefined): void {
 export function getAuthService(): AuthService {
   if (override !== undefined) return override;
   if (config === undefined) throw new Error('features-auth: call configureAuth() before the first screen');
-  const { baseUrl, clientType, deviceName } = config;
+  const { baseUrl, clientType, deviceName, wipeHistory } = config;
   service ??= (() => {
     const secrets = createSecretStore();
     const mlsState = createMlsStateStore();
@@ -44,6 +46,7 @@ export function getAuthService(): AuthService {
       crypto: { createKeyPackages, createLastResortKeyPackage, signPublish, exportDeviceState, restoreDeviceState },
       secrets,
       mlsState,
+      wipeHistory,
       generateDevice,
       deviceName,
       clientType,

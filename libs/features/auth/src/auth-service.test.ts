@@ -124,10 +124,12 @@ function fakeKeys(getStatus: () => string, over: KeyOptions) {
   return { crypto, keys, notices, mlsState, calls };
 }
 
-function setup(opts: KeyOptions & { api?: Partial<AuthApi>; web?: boolean; secrets?: Record<string, string> | Secrets; now?: () => number } = {}) {
+function setup(opts: KeyOptions & { wipeHistory?: () => Promise<void>; api?: Partial<AuthApi>; web?: boolean; secrets?: Record<string, string> | Secrets; now?: () => number } = {}) {
   const { api, calls } = fakeApi(opts.api);
   const secrets = isStore(opts.secrets) ? opts.secrets : memorySecrets(opts.secrets);
   let generated = 0;
+  /** The status shown at each wipe of the local history. */
+  const wipes: string[] = [];
   // Assigned right below; the stand-ins read the service's status only when called.
   // eslint-disable-next-line prefer-const
   let service: AuthService;
@@ -139,6 +141,10 @@ function setup(opts: KeyOptions & { api?: Partial<AuthApi>; web?: boolean; secre
     crypto: fake.crypto,
     secrets,
     mlsState: fake.mlsState,
+    wipeHistory: async () => {
+      wipes.push(service.getState().status);
+      await opts.wipeHistory?.();
+    },
     generateDevice: async () => {
       generated += 1;
       return { publicKey: PUBLIC_KEY, secretKey: SECRET_KEY };
@@ -147,7 +153,7 @@ function setup(opts: KeyOptions & { api?: Partial<AuthApi>; web?: boolean; secre
     clientType: opts.web ? 'web' : 'native',
     now: opts.now ?? (() => NOW),
   });
-  return { service, calls, secrets, mlsState: fake.mlsState, generated: () => generated, keyCalls: fake.calls };
+  return { service, calls, secrets, mlsState: fake.mlsState, generated: () => generated, keyCalls: fake.calls, wipes };
 }
 
 const failure = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e as ApiError);
@@ -886,5 +892,166 @@ describe('AuthService MLS state persistence', () => {
     await service.restore();
 
     expect(service.getState().status).toBe('signedIn');
+  });
+});
+
+describe('AuthService local history', () => {
+  const REFUSED = () => Promise.reject(new ApiError('INVALID_REFRESH', 401));
+  const NO_NOTICE: KeyOptions = { notices: { readFinal: REFUSED } };
+  const RECORD = { accountId: 'acc-old', deviceId: 'dev-old', publicKey: 'AAAA', secretKey: 'AAAA' };
+  const PRIMARY = { [SECRET_KEYS.refreshToken]: 'last-refresh', device: JSON.stringify(RECORD) };
+  const LINKED = { ...PRIMARY, device: JSON.stringify({ ...RECORD, linked: true }) };
+  const NOTICE: Notice = { id: 'n-1', kind: 'REREGISTRATION', outcome: 'REGISTRATION_COMPLETED', createdAt: 1 } as unknown as Notice;
+  const answer = (accountId: string): Partial<AuthApi> => ({ refresh: REFUSED, verify: async () => ({ accountId, deviceId: 'dev-new', session: session(1) }) });
+  const memoryMls = () => {
+    let blob: Uint8Array | null = Uint8Array.of(1);
+    return { save: async (b: Uint8Array) => void (blob = b), load: async () => blob, clear: async () => void (blob = null) };
+  };
+  const signIn = async (service: AuthService) => {
+    await service.requestCode('+380501234567');
+    await service.verifyCode('123456');
+  };
+
+  it('is wiped at start when a Linked Device was revoked while the app was closed', async () => {
+    const mlsState = memoryMls();
+    const { service, secrets, wipes } = setup({ ...NO_NOTICE, mlsState, secrets: LINKED, api: { refresh: REFUSED } });
+
+    await service.restore();
+
+    expect(service.getState().status).toBe('signedOut');
+    expect(wipes).toHaveLength(1);
+    expect(await mlsState.load()).toBeNull();
+    expect(secrets.dump()).toEqual({});
+  });
+
+  it('is wiped for a Linked Device even when the final Notices can not be asked for', async () => {
+    const { service, wipes } = setup({ notices: { readFinal: async () => Promise.reject(new ApiError('NETWORK', 0)) }, secrets: LINKED, api: { refresh: REFUSED } });
+
+    await service.restore();
+
+    expect(wipes).toHaveLength(1);
+  });
+
+  it('leaves the signed-in screens before it is wiped when the refusal comes while the app runs', async () => {
+    let time = NOW;
+    let refused = false;
+    const { service, wipes } = setup({ ...NO_NOTICE, secrets: LINKED, now: () => time, api: { refresh: async () => (refused ? REFUSED() : session(2)) } });
+    await service.restore();
+    expect(service.getState().status).toBe('signedIn');
+    refused = true;
+    time += DAY;
+
+    expect(await failure(service.getAccessToken())).toMatchObject({ code: 'INVALID_REFRESH' });
+
+    expect(wipes).toEqual(['signedOut']);
+    expect(service.getState()).toMatchObject({ status: 'signedOut', accountId: undefined, deviceId: undefined });
+  });
+
+  it('is wiped on a Primary Device whose number was registered again elsewhere, and the Notice about it stays', async () => {
+    const { service, wipes } = setup({ final: [NOTICE], secrets: PRIMARY, api: { refresh: REFUSED } });
+
+    await service.restore();
+
+    expect(wipes).toHaveLength(1);
+    expect(service.getState()).toMatchObject({ status: 'signedOut', notices: [NOTICE] });
+  });
+
+  it('is kept on a Primary Device whose session only ran out, and is there when the same Account signs in again', async () => {
+    const { service, wipes } = setup({ ...NO_NOTICE, secrets: PRIMARY, api: answer('acc-old') });
+
+    await service.restore();
+    await signIn(service);
+
+    expect(service.getState()).toMatchObject({ status: 'signedIn', accountId: 'acc-old' });
+    expect(wipes).toEqual([]);
+  });
+
+  it('is kept when the server can not be reached', async () => {
+    const { service, wipes } = setup({ secrets: LINKED, api: { refresh: async () => Promise.reject(new ApiError('NETWORK', 0)) } });
+
+    await service.restore();
+
+    expect(wipes).toEqual([]);
+  });
+
+  it('is wiped before another Account signs in on this install', async () => {
+    const mlsState = memoryMls();
+    const first = setup({ ...NO_NOTICE, secrets: PRIMARY, api: { refresh: REFUSED } });
+    await first.service.restore();
+    const { service, wipes } = setup({ ...NO_NOTICE, mlsState, secrets: first.secrets, api: answer('acc-new'), keys: { publish: async () => Promise.reject(new ApiError('NETWORK', 0)) } });
+    await service.restore();
+
+    await signIn(service);
+
+    expect(wipes).toEqual(['signedOut']);
+    expect(service.getState()).toMatchObject({ status: 'signedIn', accountId: 'acc-new' });
+    expect(await mlsState.load()).toEqual(FAKE_MLS_STATE);
+  });
+
+  it('is wiped before a Device of another Account is linked on this install', async () => {
+    const { service, secrets, wipes } = setup({ ...NO_NOTICE, secrets: PRIMARY, api: { refresh: REFUSED } });
+    await service.restore();
+
+    await service.adoptLinkedSession({ accountId: 'acc-new', deviceId: 'dev-new', session: session(1), keys: { publicKey: PUBLIC_KEY, secretKey: SECRET_KEY } });
+
+    expect(wipes).toEqual(['signedOut']);
+    expect(JSON.parse(secrets.dump()['device']!)).toMatchObject({ accountId: 'acc-new', linked: true });
+  });
+
+  it('is wiped at sign-in when nobody knows whose it is', async () => {
+    const { service, wipes } = setup({ secrets: { [SECRET_KEYS.storageKey]: 'k' } });
+    await service.restore();
+
+    await signIn(service);
+
+    expect(wipes).toEqual(['signedOut']);
+  });
+
+  it('is wiped at the next start when the first try failed', async () => {
+    const first = setup({ final: [NOTICE], secrets: PRIMARY, api: { refresh: REFUSED }, wipeHistory: async () => Promise.reject(new Error('disk')) });
+    await first.service.restore();
+    expect(first.service.getState().status).toBe('signedOut');
+
+    const second = setup({ secrets: first.secrets });
+    await second.service.restore();
+    const third = setup({ secrets: first.secrets });
+    await third.service.restore();
+
+    expect(second.wipes).toHaveLength(1);
+    expect(third.wipes).toEqual([]);
+  });
+
+  it('keeps another Account out while it can not be wiped', async () => {
+    let broken = true;
+    const { service, secrets } = setup({ ...NO_NOTICE, secrets: PRIMARY, api: answer('acc-new'), wipeHistory: async () => (broken ? Promise.reject(new Error('disk')) : undefined) });
+    await service.restore();
+
+    expect(await failure(signIn(service))).toBeDefined();
+    expect(service.getState().status).toBe('signedOut');
+    expect(secrets.dump()['device']).toBeUndefined();
+    expect(secrets.dump()[SECRET_KEYS.refreshToken]).toBeUndefined();
+
+    broken = false;
+    await signIn(service);
+    expect(service.getState()).toMatchObject({ status: 'signedIn', accountId: 'acc-new' });
+  });
+
+  it('is not wiped under a new sign-in: that one waits for a wipe already running', async () => {
+    let finish: () => void = () => undefined;
+    const running = new Promise<void>((resolve) => (finish = resolve));
+    const { service, secrets, wipes } = setup({ ...NO_NOTICE, secrets: LINKED, api: answer('acc-old'), wipeHistory: () => running });
+    const restoring = service.restore();
+    for (let i = 0; i < 100 && wipes.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(wipes).toHaveLength(1);
+
+    const signingIn = signIn(service);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(service.getState().status).not.toBe('signedIn');
+    finish();
+    await Promise.all([restoring, signingIn]);
+
+    expect(service.getState()).toMatchObject({ status: 'signedIn', deviceId: 'dev-new' });
+    expect(JSON.parse(secrets.dump()['device']!)).toMatchObject({ deviceId: 'dev-new' });
+    expect(secrets.dump()[SECRET_KEYS.refreshToken]).toBe('refresh-1');
   });
 });
