@@ -14,6 +14,8 @@ export interface LiveKitConnectParams {
   keyHex: string;
   callType: CallMediaKind;
   keyIndex?: number;
+  /** Asked when the microphone is about to start: the user can mute while the call is connecting. */
+  isMuted?: () => boolean;
   /** Set when the phone's own call screen shows this call (native only). */
   systemCall?: SystemCallMedia;
 }

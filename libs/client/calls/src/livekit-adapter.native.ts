@@ -302,7 +302,7 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
         if (room !== r) return;
         if (!activated && systemManagesAudio) await startOwnAudioSession();
       }
-      await r.localParticipant.setMicrophoneEnabled(true);
+      if (!params.isMuted?.()) await r.localParticipant.setMicrophoneEnabled(true);
       cameraEnabled = params.callType === 'video';
       if (cameraEnabled) {
         await r.localParticipant.setCameraEnabled(true, {

@@ -298,6 +298,16 @@ describe('a connected call', () => {
   });
 });
 
+it('an unanswered group call stops ringing but can still be joined from its banner', async () => {
+  const t = start({ call: { kind: 'group', state: 'ACTIVE' } });
+  await t.push();
+  expect(t.engine.getSnapshot()).toMatchObject({ phase: 'incoming_ringing', callKind: 'group' });
+  native.emit('onCallReportedEnded', { id: 'os-1', session: session(), reason: 'unanswered' });
+  await flush();
+  expect(t.engine.getSnapshot().phase).toBe('ended');
+  expect(Object.keys(t.engine.getSnapshot().activeGroupCalls)).toEqual(['conv-1']);
+});
+
 it('a bridge that is gone listens to nothing', () => {
   const before = native.listenerCount();
   const t = start();

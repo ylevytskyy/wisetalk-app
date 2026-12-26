@@ -429,6 +429,12 @@ export class CallEngine {
         keyMaterial = await this.exportCallKey(conversationId);
       }
 
+      // Left while the join was on its way: do not enter the room any more.
+      if (this.disposed || !this.isConnecting(callId)) {
+        await this.callsApi.leaveCall?.(accessToken, callId).catch(() => undefined);
+        return;
+      }
+
       // enterActiveGroupCall owns server leaveCall rollback if LiveKit connect fails.
       joinedOnServer = false;
       await this.enterActiveGroupCall({
@@ -469,6 +475,7 @@ export class CallEngine {
     if (!callId || this.snapshot.callKind !== 'group') return;
 
     const endedAtMs = this.now();
+    this.stopConnecting(endedAtMs);
     // Leave the LiveKit room before signalling (see endCall): the last leaver's request deletes the room.
     await this.teardownMedia();
 
@@ -696,7 +703,6 @@ export class CallEngine {
       ...this.snapshot,
       phase: 'active',
       connectedAtMs: this.now(),
-      muted: false,
       cameraOff: invite.callType !== 'video',
     });
     this.startHeartbeat();
@@ -766,6 +772,7 @@ export class CallEngine {
     const callType = this.snapshot.callType;
     const connectedAtMs = this.snapshot.connectedAtMs;
     const endedAtMs = this.now();
+    this.stopConnecting(endedAtMs);
 
     // Leave the LiveKit room before signalling: the server deletes the room on end, and a deletion that
     // reaches a still-connected client makes LiveKit tear its data channels down as an unexpected close.
@@ -886,7 +893,7 @@ export class CallEngine {
       callType: params.callType,
       callKind: 'group',
       direction: params.direction,
-      muted: false,
+      muted: this.snapshot.callId === params.callId && this.snapshot.muted,
       cameraOff: params.callType !== 'video',
       participants: participantStates,
       currentMlsEpoch: params.keyMaterial.epoch,
@@ -1168,6 +1175,12 @@ export class CallEngine {
     }
   }
 
+  /** A hang-up has to be visible at once to an answer that is still on its way, or it would enter the room. */
+  private stopConnecting(endedAtMs: number): void {
+    if (this.snapshot.phase !== 'connecting') return;
+    this.updateSnapshot({ ...this.snapshot, phase: 'ended', endReason: 'completed', endedAtMs });
+  }
+
   private isConnecting(callId: string): boolean {
     return this.snapshot.callId === callId && this.snapshot.phase === 'connecting';
   }
@@ -1250,7 +1263,15 @@ export class CallEngine {
 
     try {
       const systemCall = this.snapshot.callId === null ? undefined : this.systemCallFor?.(this.snapshot.callId);
-      await adapter.connect({ url, token, keyHex, callType, keyIndex, ...(systemCall ? { systemCall } : {}) });
+      await adapter.connect({
+        url,
+        token,
+        keyHex,
+        callType,
+        keyIndex,
+        isMuted: () => this.snapshot.muted,
+        ...(systemCall ? { systemCall } : {}),
+      });
     } catch (err) {
       if (this.adapter !== adapter) throw new ConnectSupersededError();
       throw err;

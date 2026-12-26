@@ -378,6 +378,24 @@ describe('LiveKitAdapter (native)', () => {
     expect(await connectWith(true, false)).toEqual(['own audio', 'connect', 'activate', 'microphone', 'own audio stopped']);
   });
 
+  it('does not start the microphone when the user muted while the call was connecting', async () => {
+    const { room } = createFakeNativeRoom();
+    let muted = false;
+    room.connect = vi.fn(async () => void (muted = true));
+    const adapter = createNativeLiveKitAdapter({
+      createRoom: () => room,
+      createKeyProvider: () => ({ setKey: vi.fn(async () => undefined) }),
+    });
+    await adapter.connect({
+      url: 'ws://127.0.0.1:4105',
+      token: 'jwt-native',
+      keyHex: 'd'.repeat(64),
+      callType: 'audio',
+      isMuted: () => muted,
+    });
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+  });
+
   it('does not start the microphone when the call is hung up while the system starts its audio', async () => {
     const { room } = createFakeNativeRoom();
     let activate: (ok: boolean) => void = () => undefined;

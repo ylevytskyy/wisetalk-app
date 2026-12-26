@@ -22,7 +22,7 @@ export interface AppConfig {
   sweepIntervalMs?: number;
   /** Active call busy lock TTL in ms (default 120_000). */
   activeLockTtlMs?: number;
-  /** Upstream gRPC call deadline in ms (default 3_000). */
+  /** Upstream gRPC call deadline in ms (default 3_000; 12_000 for pushes). */
   upstreamDeadlineMs?: number;
   /** Event bus wiring; omit to run without the relay and the projector. */
   kafka?: KafkaConfig;

@@ -156,14 +156,59 @@ describe('CallEngine', () => {
       mlsEpoch: 5,
       expiresAtMs: 50_000,
     });
+    // The hang-up request is the slower one: the answer comes back first.
+    const hangUps: Array<() => void> = [];
+    vi.mocked(callsApi.endCall).mockImplementation(() => new Promise((resolve) => hangUps.push(resolve)));
     const accepting = engine.acceptCall();
     await vi.waitFor(() => expect(callsApi.acceptCall).toHaveBeenCalled());
-    await engine.endCall();
+    const ending = engine.endCall();
     answer();
-    await accepting;
+    // One request for the hang-up, one because the answer reached the server too.
+    await vi.waitFor(() => expect(callsApi.endCall).toHaveBeenCalledTimes(2));
+    for (const done of hangUps) done();
+    await Promise.all([accepting, ending]);
     expect(adapter.connect).not.toHaveBeenCalled();
     expect(callsApi.endCall).toHaveBeenLastCalledWith('tok-bob', 'call-in-1');
     expect(engine.getSnapshot().phase).toBe('ended');
+  });
+
+  it('stays muted when the user mutes while the call is connecting', async () => {
+    const realtime = createFakeRealtime();
+    const adapter = createFakeAdapter();
+    let muteAtStart: boolean | undefined;
+    let connected: () => void = () => undefined;
+    vi.mocked(adapter.connect).mockImplementation(async (params) => {
+      await new Promise<void>((resolve) => (connected = resolve));
+      muteAtStart = params.isMuted?.();
+    });
+    const engine = new CallEngine({
+      callsApi: createMockCallsApi(),
+      realtime,
+      getAccessToken: async () => 'tok-bob',
+      exportCallKey: async () => ({ epoch: 5, keyBytes: new Uint8Array(32), keyHex: 'a'.repeat(64) }),
+      createAdapter: () => adapter,
+    });
+    realtime.emit({
+      type: 'call.invite',
+      callId: 'call-in-1',
+      conversationId: 'conv-1',
+      callerDeviceId: 'dev-alice',
+      callerAccountId: 'acc-alice',
+      callType: 'audio',
+      roomName: 'r',
+      livekitUrl: 'ws://lk',
+      livekitToken: 't',
+      mlsEpoch: 5,
+      expiresAtMs: 50_000,
+    });
+    const accepting = engine.acceptCall();
+    await vi.waitFor(() => expect(adapter.connect).toHaveBeenCalled());
+    await engine.toggleMute();
+    connected();
+    await accepting;
+    expect(muteAtStart).toBe(true);
+    expect(engine.getSnapshot()).toMatchObject({ phase: 'active', muted: true });
+    engine.dispose();
   });
 
   it('runs the full incoming call lifecycle (invite -> accept -> mute -> upgradeToVideo -> end) and emits completed event with positive durationMs', async () => {

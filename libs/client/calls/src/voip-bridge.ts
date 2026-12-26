@@ -152,9 +152,14 @@ export function createVoipBridge(deps: VoipBridgeDeps): VoipBridge {
     calls.delete(call.id);
   };
 
-  /** Stops the in-app ringing of a call that is over; a call that is already taken is left alone. */
+  /** Stops the in-app ringing; a call that is already taken is left alone. */
   const stopRinging = (call: TrackedCall, reason: 'completed' | 'cancelled' | 'missed') => {
     if (phaseOf(call.callId) !== 'incoming_ringing') return;
+    if (engine.getSnapshot().callKind === 'group') {
+      // A group call goes on without us and can still be joined; declining it only stops the ringing.
+      void engine.declineCall().catch(ignore);
+      return;
+    }
     engine.receiveCallFrame({ type: 'call.ended', callId: call.callId, conversationId: call.conversationId, reason });
   };
 

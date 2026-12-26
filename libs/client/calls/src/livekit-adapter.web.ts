@@ -286,7 +286,7 @@ export function createWebLiveKitAdapter(deps: WebLiveKitAdapterDeps = {}): LiveK
       await kp.stageKeyAtIndex(initialIndex, params.keyHex);
       await kp.switchToKeyIndex(initialIndex);
       await r.connect(params.url, params.token);
-      await r.localParticipant.setMicrophoneEnabled(true);
+      if (!params.isMuted?.()) await r.localParticipant.setMicrophoneEnabled(true);
       cameraEnabled = params.callType === 'video';
       if (cameraEnabled) {
         await r.localParticipant.setCameraEnabled(true, {
