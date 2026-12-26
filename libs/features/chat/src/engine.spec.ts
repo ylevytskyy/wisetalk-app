@@ -1334,6 +1334,27 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       expect(alice.getSnapshot().messagesByConversation[conv.conversationId]?.[0]?.receiptStatus).toBe('delivered');
     });
 
+    it('keeps the messages of a known group that is not joined yet when it reads them after a start', async () => {
+      const backend = new InMemoryBackend();
+      const { alice, bob, bobStore } = await setupPair(backend, { mailboxRetryMs: 60_000 });
+      const conv = await alice.startOrGetConversation('acc-bob', 'dev-bob');
+      await alice.sendText(conv.conversationId, 'Early');
+      const [welcome, message] = backend.mailboxes.get('dev-bob')!;
+      await bobStore.bufferPreWelcome(conv.groupId, {
+        envelopeId: message!.envelopeId,
+        groupId: conv.groupId,
+        ciphertext: fromBase64(message!.payload),
+        receivedAt: 1,
+      });
+      await bobStore.upsertConversation({ ...conv, peerAccountId: 'acc-alice', peerDeviceId: 'dev-alice' });
+      backend.mailboxes.set('dev-bob', []);
+      await bob.start();
+
+      backend.mailboxes.set('dev-bob', [welcome!]);
+      await bob.drainMailbox();
+      expect((bob.getSnapshot().messagesByConversation[conv.conversationId] ?? []).map((m) => m.body)).toEqual(['Early']);
+    });
+
     it('keeps the messages before their Welcome when the app dies while a request hangs', async () => {
       const backend = new InMemoryBackend();
       const { alice, bob, bobStore, bobApis, restartBob } = await setupPair(backend, { mailboxRetryMs: 60_000 });
