@@ -27,6 +27,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { tokenPrefixHex } from './contacts';
 import { fromBase64, toBase64 } from './encoding';
 import { resolvePersonName } from './person-name';
+import { encodeChatPayload } from './receipts';
 import { ChatEngine, type ChatCrypto, type ProfileNameStore } from './engine';
 
 // --- Isolated real-WASM per-device crypto adapter (serializes active WASM device state) ---
@@ -46,6 +47,7 @@ interface RealWasmDevice {
   state: Uint8Array;
   keyPackage: Uint8Array;
   crypto: ChatCrypto;
+  run: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
 async function createRealWasmDevice(): Promise<RealWasmDevice> {
@@ -79,7 +81,7 @@ async function createRealWasmDevice(): Promise<RealWasmDevice> {
       oprfFinalize: (states, evaluated) => webCrypto.oprfFinalize(states, evaluated),
     };
 
-    return { keys, state, keyPackage: kp.bytes, crypto };
+    return { keys, state, keyPackage: kp.bytes, crypto, run: runWithDevice };
   });
 }
 
@@ -636,7 +638,10 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
     }
   });
 
-  async function setupPair(backend: InMemoryBackend, opts?: { typingTtlMs?: number }) {
+  async function setupPair(
+    backend: InMemoryBackend,
+    opts?: { typingTtlMs?: number; welcomeRetryMs?: number; isGroupConversation?: () => Promise<boolean | undefined> },
+  ) {
     const aliceWasm = await createRealWasmDevice();
     const bobWasm = await createRealWasmDevice();
     backend.keyPackages.set('dev-alice', aliceWasm.keyPackage);
@@ -666,7 +671,7 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
       messageStore: bobStore,
       mlsStateStore: createMemoryMlsStateStore(),
       crypto: bobWasm.crypto,
-      typingTtlMs: opts?.typingTtlMs,
+      ...opts,
     });
     enginesToStop.push(alice, bob);
     return { alice, bob, aliceStore, bobStore };
@@ -795,6 +800,195 @@ describe('ChatEngine end-to-end (real MLS + OPRF WASM)', () => {
     expect(
       alice.getSnapshot().messagesByConversation[aliceFinalConv.conversationId].some((m) => m.body === 'After convergence'),
     ).toBe(true);
+  });
+
+  describe('a Welcome whose kind the server cannot tell yet', () => {
+    /** Bob has an undelivered direct message to Alice; Alice then adds Bob and Carol to a group and writes there. */
+    async function setupInvitedWhileLookupFails(opts?: { welcomeRetryMs?: number }) {
+      const backend = new InMemoryBackend();
+      const aliceWasm = await createRealWasmDevice();
+      const bobWasm = await createRealWasmDevice();
+      const carolWasm = await createRealWasmDevice();
+      backend.keyPackages.set('dev-alice', aliceWasm.keyPackage);
+
+      const lookup: { answer: () => Promise<boolean | undefined> } = { answer: async () => undefined };
+      const commits: string[] = [];
+      const bobApis = backend.createClientApis('acc-bob', 'dev-bob');
+      const bob = new ChatEngine({
+        accountId: 'acc-bob',
+        deviceId: 'dev-bob',
+        getAccessToken: async () => 'jwt-bob',
+        ...bobApis,
+        messageStore: createMemoryMessageStore(),
+        mlsStateStore: createMemoryMlsStateStore(),
+        crypto: bobWasm.crypto,
+        isGroupConversation: () => lookup.answer(),
+        onGroupCommitProcessed: (conversationId) => {
+          commits.push(conversationId);
+        },
+        ...opts,
+      });
+      enginesToStop.push(bob);
+      await bob.start();
+      await waitFor(() => bob.getSnapshot().connectionState === 'connected');
+
+      const dm = await bob.startOrGetConversation('acc-alice', 'dev-alice');
+      await bob.sendText(dm.conversationId, 'PRIVATE DM TEXT');
+
+      const created = await aliceWasm.run(() => webCrypto.createGroup([bobWasm.keyPackage, carolWasm.keyPackage]));
+      const groupId = Array.from(created.groupId, (b) => b.toString(16).padStart(2, '0')).join('');
+      const aliceApi = backend.createClientApis('acc-alice', 'dev-alice').messagingApi;
+      const inviteBob = () =>
+        aliceApi.createConversation('jwt-alice', {
+          conversationId: groupId,
+          members: [
+            { accountId: 'acc-alice', deviceId: 'dev-alice' },
+            { accountId: 'acc-bob', deviceId: 'dev-bob' },
+            { accountId: 'acc-carol', deviceId: 'dev-carol' },
+          ],
+          welcomes: [{ envelopeId: 'welcome-bob', recipientDeviceId: 'dev-bob', payload: toBase64(created.welcome!) }],
+        });
+      const aliceWritesInGroup = async (body: string) => {
+        const payload = { type: 'text', messageId: body, body, sentAt: 1, senderAccountId: 'acc-alice' } as const;
+        const encrypted = await aliceWasm.crypto.encryptMessage(created.groupId, encodeChatPayload(payload));
+        await aliceApi.sendMessageEnvelope('jwt-alice', groupId, {
+          envelopeId: `env-${body}`,
+          payload: toBase64(encrypted.ciphertext),
+          kind: 'application',
+        });
+      };
+      const aliceRotatesKeys = async () => {
+        const staged = await aliceWasm.run(async () => {
+          const out = await webCrypto.stageSelfUpdate(created.groupId);
+          await webCrypto.mergePendingCommit(created.groupId);
+          return out;
+        });
+        await aliceApi.sendMessageEnvelope('jwt-alice', groupId, {
+          envelopeId: 'env-commit',
+          payload: toBase64(staged.commit),
+          kind: 'commit',
+        });
+      };
+      const sentIntoGroupByBob = () =>
+        ['dev-alice', 'dev-carol'].flatMap((id) =>
+          (backend.mailboxes.get(id) ?? []).filter((e) => e.conversationId === groupId && e.senderDeviceId === 'dev-bob'),
+        );
+      return { backend, bob, bobApis, dm, groupId, lookup, commits, inviteBob, aliceWritesInGroup, aliceRotatesKeys, sentIntoGroupByBob };
+    }
+
+    it.each([
+      ['is unknown', async () => undefined],
+      ['fails', async () => Promise.reject(new Error('network down'))],
+    ])('sends no direct message into the group when the lookup %s, and opens the group in order later', async (_name, answer) => {
+      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 60_000 });
+      t.lookup.answer = answer;
+      await t.inviteBob();
+      await t.bob.drainMailbox();
+      await t.aliceRotatesKeys();
+      await t.aliceWritesInGroup('After the key rotation');
+      await t.bob.drainMailbox();
+
+      expect(t.sentIntoGroupByBob()).toEqual([]);
+      expect(t.bob.getSnapshot().conversations).toMatchObject([{ conversationId: t.dm.conversationId, groupId: t.dm.groupId }]);
+      // The Welcome and everything after it wait on the server.
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(3);
+
+      t.lookup.answer = async () => true;
+      await t.bob.drainMailbox();
+
+      const conversations = t.bob.getSnapshot().conversations;
+      expect(conversations).toHaveLength(2);
+      expect(conversations.find((c) => c.conversationId === t.groupId)?.kind).toBe('group');
+      expect(conversations.find((c) => c.conversationId === t.dm.conversationId)?.groupId).toBe(t.dm.groupId);
+      expect(t.commits).toEqual([t.groupId]);
+      expect((t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).map((m) => m.body)).toEqual(['After the key rotation']);
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(0);
+    });
+
+    it('asks again by itself until the server answers, while other chats keep working', async () => {
+      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 20 });
+      let asked = 0;
+      t.lookup.answer = async () => {
+        asked += 1;
+        return asked < 3 ? undefined : true;
+      };
+      await t.inviteBob();
+      await t.bob.sendText(t.dm.conversationId, 'Still works');
+
+      await waitFor(() => t.bob.getSnapshot().conversations.length === 2);
+      expect(t.bob.getSnapshot().conversations.find((c) => c.conversationId === t.groupId)?.kind).toBe('group');
+      expect(asked).toBe(3);
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(0);
+    });
+
+    it('keeps holding the group when reading the mailbox stops at another envelope', async () => {
+      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 60_000 });
+      await t.inviteBob();
+      await t.bob.drainMailbox();
+      const waiting = t.backend.mailboxes.get('dev-bob')!;
+      const broken = { ...waiting[0]!, envelopeId: 'broken', conversationId: t.dm.groupId, kind: 'application' as const, payload: 'AAAA', seq: 0.5 };
+      t.backend.mailboxes.set('dev-bob', [broken, ...waiting]);
+      await expect(t.bob.drainMailbox()).rejects.toThrow();
+      await t.aliceRotatesKeys();
+      await t.aliceWritesInGroup('After the key rotation');
+
+      t.backend.mailboxes.set('dev-bob', t.backend.mailboxes.get('dev-bob')!.filter((e) => e.envelopeId !== 'broken'));
+      t.lookup.answer = async () => true;
+      await t.bob.drainMailbox();
+      expect(t.commits).toEqual([t.groupId]);
+      expect((t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).map((m) => m.body)).toEqual(['After the key rotation']);
+    });
+
+    it('shows new messages of an opened group even when reading the mailbox stops after its Welcome', async () => {
+      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 60_000 });
+      await t.inviteBob();
+      await t.aliceWritesInGroup('Waited');
+      await t.bob.drainMailbox();
+      expect(t.backend.getMailboxCount('dev-bob')).toBe(2);
+
+      t.lookup.answer = async () => true;
+      vi.spyOn(t.bobApis.messagingApi, 'sendMessageEnvelope').mockRejectedValueOnce(new Error('network down'));
+      await expect(t.bob.drainMailbox()).rejects.toThrow('network down');
+
+      await t.aliceWritesInGroup('Live');
+      await waitFor(() => (t.bob.getSnapshot().messagesByConversation[t.groupId] ?? []).some((m) => m.body === 'Live'));
+    });
+
+    it('opens a held direct chat as a direct chat with its messages in order once the server answers', async () => {
+      const backend = new InMemoryBackend();
+      let answer: boolean | undefined;
+      const { alice, bob } = await setupPair(backend, { isGroupConversation: async () => answer, welcomeRetryMs: 60_000 });
+      await alice.start();
+      await bob.start();
+      await waitFor(() => bob.getSnapshot().connectionState === 'connected');
+
+      const conv = await alice.startOrGetConversation('acc-bob', 'dev-bob');
+      await alice.sendText(conv.conversationId, 'First');
+      await alice.sendText(conv.conversationId, 'Second');
+      await bob.drainMailbox();
+      expect(bob.getSnapshot().conversations).toEqual([]);
+      expect(backend.getMailboxCount('dev-bob')).toBe(3);
+
+      answer = false;
+      await bob.drainMailbox();
+      expect(bob.getSnapshot().conversations).toHaveLength(1);
+      expect(bob.getSnapshot().conversations[0]?.kind).not.toBe('group');
+      expect((bob.getSnapshot().messagesByConversation[conv.conversationId] ?? []).map((m) => m.body)).toEqual(['First', 'Second']);
+      expect(backend.getMailboxCount('dev-bob')).toBe(0);
+    });
+
+    it('stops asking once the engine is stopped', async () => {
+      const t = await setupInvitedWhileLookupFails({ welcomeRetryMs: 20 });
+      const answer = vi.fn(async () => undefined);
+      t.lookup.answer = answer;
+      await t.inviteBob();
+      await waitFor(() => answer.mock.calls.length > 0);
+      t.bob.stop();
+      await t.bob.drainMailbox();
+      const asked = answer.mock.calls.length;
+      await new Promise((r) => setTimeout(r, 150));
+      expect(answer).toHaveBeenCalledTimes(asked);
+    });
   });
 
   it('buffers an application message arriving before its Welcome and decrypts it immediately once Welcome arrives', async () => {

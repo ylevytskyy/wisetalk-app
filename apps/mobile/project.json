@@ -35,6 +35,7 @@
         { "projects": ["svc-keys"], "target": "build" },
         { "projects": ["svc-contacts"], "target": "build" },
         { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["svc-groups"], "target": "build" },
         { "projects": ["realtime"], "target": "build" }
       ],
       "options": { "command": "pnpm exec playwright test --config e2e/chat.config.ts", "cwd": "apps/mobile" }
@@ -49,6 +50,7 @@
         { "projects": ["svc-keys"], "target": "build" },
         { "projects": ["svc-contacts"], "target": "build" },
         { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["svc-groups"], "target": "build" },
         { "projects": ["svc-media"], "target": "build" },
         { "projects": ["realtime"], "target": "build" }
       ],
@@ -64,6 +66,7 @@
         { "projects": ["svc-keys"], "target": "build" },
         { "projects": ["svc-contacts"], "target": "build" },
         { "projects": ["svc-messaging"], "target": "build" },
+        { "projects": ["svc-groups"], "target": "build" },
         { "projects": ["svc-media"], "target": "build" },
         { "projects": ["svc-calls"], "target": "build" },
         { "projects": ["svc-notifications"], "target": "build" },

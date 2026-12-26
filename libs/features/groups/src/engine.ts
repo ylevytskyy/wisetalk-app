@@ -857,13 +857,16 @@ export class GroupsEngine {
 
   /**
    * Tells whether a received Welcome belongs to a group. The server answers GROUP_NOT_FOUND for a direct chat, while
-   * NOT_A_MEMBER means the group exists and this account is not recorded in it yet.
+   * NOT_A_MEMBER means the group exists and this account is not recorded in it yet. Any other failure leaves the
+   * answer unknown (`undefined`).
    */
-  async isGroupConversation(conversationId: string): Promise<boolean> {
+  async isGroupConversation(conversationId: string): Promise<boolean | undefined> {
     try {
-      return (await this.refreshGroup(conversationId)) !== null;
+      await this.groupsApi.getGroup(await this.getAccessToken(), conversationId);
+      return true;
     } catch (err) {
-      return isNotAMember(err);
+      if (isNotAMember(err)) return true;
+      return err instanceof GroupsApiError && err.code === 'GROUP_NOT_FOUND' ? false : undefined;
     }
   }
 

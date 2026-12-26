@@ -155,7 +155,7 @@ export default function AppLayout() {
               () => undefined,
               () => undefined,
             ),
-          isGroupConversation: (conversationId) => activeGroups?.isGroupConversation(conversationId) ?? false,
+          isGroupConversation: (conversationId) => activeGroups?.isGroupConversation(conversationId),
           getOwnDeviceIds,
         });
         if (cancelled) {

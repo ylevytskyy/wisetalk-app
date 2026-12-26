@@ -19,6 +19,7 @@ const SERVICE_LOG_PATHS: readonly string[] = process.env['MEDIA_E2E_SERVICE_LOGS
       'svc-keys.log',
       'svc-contacts.log',
       'svc-messaging.log',
+      'svc-groups.log',
       'svc-media.log',
       'realtime.log',
       'edge.log',
@@ -200,7 +201,7 @@ async function listMediaBlobs(): Promise<Array<{ blob_id: string; upload_state: 
 }
 
 function assertLogsContainNone(forbidden: readonly string[]): void {
-  expect(SERVICE_LOG_PATHS.length).toBe(7);
+  expect(SERVICE_LOG_PATHS.length).toBe(8);
   for (const fullPath of SERVICE_LOG_PATHS) {
     expect(existsSync(fullPath), `service log exists: ${fullPath}`).toBe(true);
     const content = readFileSync(fullPath, 'utf8');
@@ -422,7 +423,7 @@ test('M5 E2EE Media Blobs: EXIF-stripped image, voice note, resumable >5MiB mult
     await expect(bobReloadedChat.getByTestId('chat-messages').getByTestId('media-save-btn')).toBeVisible({ timeout: 20_000 });
     expect(s3GetCountAfterReload).toBe(0);
 
-    // --- 7. Zero-leak assertions across raw IndexedDB, SeaweedFS S3, Postgres media_blobs, and all 7 service logs ---
+    // --- 7. Zero-leak assertions across raw IndexedDB, SeaweedFS S3, Postgres media_blobs, and all 8 service logs ---
     const forbiddenPlaintext = [
       EXIF_SENTINEL,
       VOICE_SENTINEL,
@@ -503,7 +504,7 @@ test('M5 E2EE Media Blobs: EXIF-stripped image, voice note, resumable >5MiB mult
       expect(mediaDbDump, `Postgres media schema must not contain ${token}`).not.toContain(token);
     }
 
-    // 7d. All 7 service logs.
+    // 7d. all 8 service logs.
     assertLogsContainNone(forbiddenPlaintext);
 
     await alice.page.screenshot({ path: join(ARTIFACTS, 'alice-media-final.png') });

@@ -11,7 +11,7 @@ import { RedpandaContainer, type StartedRedpandaContainer } from '@testcontainer
 import { ValkeyContainer, type StartedValkeyContainer } from '@testcontainers/valkey';
 import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
 
-// Full M5 media stack: built web export + edge + realtime + svc-identity + svc-keys + svc-contacts + svc-messaging + svc-media
+// Full M5 media stack: built web export + edge + realtime + svc-identity + svc-keys + svc-contacts + svc-messaging + svc-media + svc-groups
 // backed by Testcontainers Postgres, Valkey, Redpanda, and SeaweedFS S3 (same images as infra/docker-compose.yml).
 const POSTGRES_IMAGE = 'postgres:18.6';
 const REDPANDA_IMAGE = 'redpandadata/redpanda:v26.2.3';
@@ -54,7 +54,7 @@ export interface MediaStack {
   s3SecretKey: string;
   /** Directory containing service logs. */
   artifactsDir: string;
-  /** Absolute paths to all 7 service logs (`svc-identity`, `svc-keys`, `svc-contacts`, `svc-messaging`, `svc-media`, `realtime`, `edge`). */
+  /** Absolute paths to all 8 service logs (`svc-identity`, `svc-keys`, `svc-contacts`, `svc-messaging`, `svc-groups`, `svc-media`, `realtime`, `edge`). */
   serviceLogPaths: readonly string[];
   stop(): Promise<void>;
 }
@@ -180,6 +180,8 @@ export async function startMediaStack(): Promise<MediaStack> {
     join(ROOT, 'dist/apps/svc-contacts/provision.mjs'),
     join(ROOT, 'dist/apps/svc-messaging/main.mjs'),
     join(ROOT, 'dist/apps/svc-messaging/provision.mjs'),
+    join(ROOT, 'dist/apps/svc-groups/main.mjs'),
+    join(ROOT, 'dist/apps/svc-groups/provision.mjs'),
     join(ROOT, 'dist/apps/svc-media/main.mjs'),
     join(ROOT, 'dist/apps/svc-media/provision.mjs'),
   ];
@@ -256,7 +258,8 @@ export async function startMediaStack(): Promise<MediaStack> {
     const sessionPublicKeys = JSON.stringify({ 'e2e-session': session.publicPem });
     const oprfServerKey = randomBytes(32).toString('hex');
 
-    const [identityPort, keysPort, contactsPort, messagingPort, mediaPort, realtimePort, edgePort] = await Promise.all([
+    const [identityPort, keysPort, contactsPort, messagingPort, mediaPort, groupsPort, realtimePort, edgePort] = await Promise.all([
+      freePort(),
       freePort(),
       freePort(),
       freePort(),
@@ -277,6 +280,7 @@ export async function startMediaStack(): Promise<MediaStack> {
     const keysDbPassword = 'e2e-only-svc-keys-password';
     const contactsDbPassword = 'e2e-only-svc-contacts-password';
     const messagingDbPassword = 'e2e-only-svc-messaging-password';
+    const groupsDbPassword = 'e2e-only-svc-groups-password';
     const mediaDbPassword = 'e2e-only-svc-media-password';
 
     provisionSchema('svc-identity', join(ROOT, 'dist/apps/svc-identity/provision.mjs'), {
@@ -294,6 +298,10 @@ export async function startMediaStack(): Promise<MediaStack> {
     provisionSchema('svc-messaging', join(ROOT, 'dist/apps/svc-messaging/provision.mjs'), {
       ADMIN_DATABASE_URL: adminUrl,
       SVC_MESSAGING_DB_PASSWORD: messagingDbPassword,
+    });
+    provisionSchema('svc-groups', join(ROOT, 'dist/apps/svc-groups/provision.mjs'), {
+      ADMIN_DATABASE_URL: adminUrl,
+      SVC_GROUPS_DB_PASSWORD: groupsDbPassword,
     });
     provisionSchema('svc-media', join(ROOT, 'dist/apps/svc-media/provision.mjs'), {
       ADMIN_DATABASE_URL: adminUrl,
@@ -367,10 +375,29 @@ export async function startMediaStack(): Promise<MediaStack> {
       ),
     );
 
+    // The app asks svc-groups about every new conversation: without it a direct chat's Welcome waits unopened.
+    children.push(
+      spawnNode(
+        join(ROOT, 'dist/apps/svc-groups/main.mjs'),
+        {
+          SVC_GROUPS_DATABASE_URL: `postgres://svc_groups:${groupsDbPassword}@${pgHost}:${pgPort}/${pgDb}`,
+          GRPC_ADDRESS: `127.0.0.1:${groupsPort}`,
+          MESSAGING_GRPC_ADDRESS: `127.0.0.1:${messagingPort}`,
+          IDENTITY_GRPC_ADDRESS: `127.0.0.1:${identityPort}`,
+          INTERNAL_AUTH_PUBLIC_KEYS: internalKeys,
+          INTERNAL_AUTH_SIGNING_KEY: internal.privatePem,
+          INTERNAL_AUTH_KID: 'e2e-internal',
+          KAFKA_BROKERS: kafkaBrokers,
+        },
+        openLog('svc-groups'),
+      ),
+    );
+
     waitForGrpcHealth('svc-contacts', contactsPort);
     waitForGrpcHealth('svc-identity', identityPort);
     waitForGrpcHealth('svc-keys', keysPort);
     waitForGrpcHealth('svc-messaging', messagingPort);
+    waitForGrpcHealth('svc-groups', groupsPort);
 
     children.push(
       spawnNode(
@@ -423,6 +450,7 @@ export async function startMediaStack(): Promise<MediaStack> {
           KEYS_GRPC_ADDRESS: `127.0.0.1:${keysPort}`,
           CONTACTS_GRPC_ADDRESS: `127.0.0.1:${contactsPort}`,
           MESSAGING_GRPC_ADDRESS: `127.0.0.1:${messagingPort}`,
+          GROUPS_GRPC_ADDRESS: `127.0.0.1:${groupsPort}`,
           MEDIA_GRPC_ADDRESS: `127.0.0.1:${mediaPort}`,
           REALTIME_URL: `http://127.0.0.1:${realtimePort}`,
           INTERNAL_AUTH_PUBLIC_KEYS: internalKeys,

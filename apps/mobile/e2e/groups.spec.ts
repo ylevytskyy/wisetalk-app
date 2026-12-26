@@ -34,6 +34,9 @@ const PHONE_EVE = '+380507711005';
 const PHONE_ADDING = '+380507711006';
 const PHONE_FIRST_MEMBER = '+380507711007';
 const PHONE_ADDED = '+380507711008';
+const PHONE_INVITING = '+380507711009';
+const PHONE_SECOND_MEMBER = '+380507711010';
+const PHONE_CUT_OFF = '+380507711011';
 
 const PROFILE_NAME_ALICE = 'Alice E2E 7009';
 
@@ -773,6 +776,60 @@ test('a person added to an existing group sees the group, not a direct chat, eve
   } finally {
     await pool.query('drop function if exists groups.e2e_delay_member() cascade').catch(() => undefined);
     await pool.end();
+    await Promise.allSettled([alice.context.close(), bob.context.close(), charlie.context.close()]);
+  }
+});
+
+test('an invitation whose group request fails leaves the direct chat alone and opens as a group once requests work', async ({
+  browser,
+  request,
+}) => {
+  const alice = await signUpUser(browser, request, PHONE_INVITING);
+  const bob = await signUpUser(browser, request, PHONE_SECOND_MEMBER);
+  const charlie = await signUpUser(browser, request, PHONE_CUT_OFF);
+
+  try {
+    await discoverAndStartDm(alice, PHONE_SECOND_MEMBER, bob.accountId);
+    await discoverAndStartDm(alice, PHONE_CUT_OFF, charlie.accountId);
+    const conversations = charlie.page.getByTestId('conversations-list').getByRole('button');
+    await expect(conversations).toHaveCount(1, { timeout: 25_000 });
+
+    let failedRequests = 0;
+    await charlie.page.route(/\/v1\/groups\/[^/?]+$/, async (route) => {
+      failedRequests += 1;
+      await route.abort();
+    });
+
+    await alice.page.getByTestId('new-group-button').click();
+    await alice.page.getByTestId('create-group-title-input').fill('Cut Off');
+    await alice.page.getByTestId(`create-group-contact-${bob.accountId}`).click();
+    await alice.page.getByTestId(`create-group-contact-${charlie.accountId}`).click();
+    await alice.page.getByTestId('create-group-submit').click();
+    const aliceChat = alice.page.getByTestId('chat-screen');
+    await expect(aliceChat.getByTestId('chat-group-member-count')).toContainText('3 members', { timeout: 20_000 });
+    const groupId = decodeURIComponent(alice.page.url().match(/\/chat\/([^/?#]+)/)![1]!);
+    await sendTextMessage(alice.page, 'Sent while Charlie was cut off');
+
+    await expect.poll(() => failedRequests, { timeout: 25_000 }).toBeGreaterThan(0);
+    await charlie.page.waitForTimeout(1_000);
+    await expect(conversations).toHaveCount(1);
+
+    await charlie.page.unroute(/\/v1\/groups\/[^/?]+$/);
+    const groupItem = charlie.page.getByTestId(`conversation-item-${groupId}`);
+    await expect(groupItem).toContainText('Cut Off', { timeout: 40_000 });
+    await expect(conversations).toHaveCount(2);
+    await groupItem.click();
+    const charlieChat = charlie.page.getByTestId('chat-screen');
+    await expect(charlieChat.getByTestId('chat-messages').getByText('Sent while Charlie was cut off')).toBeVisible({
+      timeout: 25_000,
+    });
+    await sendTextMessage(charlie.page, 'Back again');
+    await expect(aliceChat.getByTestId('chat-messages').getByText('Back again')).toBeVisible({ timeout: 25_000 });
+
+    expect(alice.problems).toEqual([]);
+    expect(bob.problems).toEqual([]);
+    expect(charlie.problems).toEqual([]);
+  } finally {
     await Promise.allSettled([alice.context.close(), bob.context.close(), charlie.context.close()]);
   }
 });
