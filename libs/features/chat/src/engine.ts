@@ -1677,7 +1677,8 @@ export class ChatEngine {
   /** Resolves to false when a message was kept for a retry. One that cannot be opened is dropped. */
   private async finishBuffered(groupIdHex: string, senderDeviceId: string): Promise<boolean> {
     const items = this.unfinishedBuffered.get(groupIdHex)?.items ?? [];
-    const kept: BufferedEnvelope[] = [];
+    const unfinished: BufferedEnvelope[] = [];
+    const stillWaiting: BufferedEnvelope[] = [];
     try {
       for (const item of await this.messageStore.drainPreWelcome(groupIdHex)) {
         if (!items.some((known) => known.envelopeId === item.envelopeId)) items.push(item);
@@ -1686,20 +1687,28 @@ export class ChatEngine {
       this.unfinishedBuffered.set(groupIdHex, { senderDeviceId, items });
       return false;
     }
+    // Reading them removed them from the store. They stay there until all are done, in case the app dies meanwhile.
+    await this.bufferAgain(groupIdHex, items);
     for (const item of items) {
       try {
-        await this.processApplicationEnvelope(groupIdHex, senderDeviceId, item.envelopeId, item.ciphertext, item.receivedAt);
-        this.markProcessed(item.envelopeId);
+        const opened = await this.processApplicationEnvelope(groupIdHex, senderDeviceId, item.envelopeId, item.ciphertext, item.receivedAt);
+        if (opened) this.markProcessed(item.envelopeId);
+        else stillWaiting.push(item);
       } catch (err) {
-        if (err instanceof UnopenableEnvelopeError) continue;
-        kept.push(item);
-        // Back to the store, so that a restart does not lose it.
-        await this.messageStore.bufferPreWelcome(groupIdHex, item).catch(() => undefined);
+        if (!(err instanceof UnopenableEnvelopeError)) unfinished.push(item);
       }
     }
-    if (kept.length === 0) this.unfinishedBuffered.delete(groupIdHex);
-    else this.unfinishedBuffered.set(groupIdHex, { senderDeviceId, items: kept });
-    return kept.length === 0;
+    if (items.length > 0) {
+      await this.messageStore.drainPreWelcome(groupIdHex).catch(() => undefined);
+      await this.bufferAgain(groupIdHex, [...stillWaiting, ...unfinished]);
+    }
+    if (unfinished.length === 0) this.unfinishedBuffered.delete(groupIdHex);
+    else this.unfinishedBuffered.set(groupIdHex, { senderDeviceId, items: unfinished });
+    return unfinished.length === 0;
+  }
+
+  private async bufferAgain(groupIdHex: string, items: readonly BufferedEnvelope[]): Promise<void> {
+    for (const item of items) await this.messageStore.bufferPreWelcome(groupIdHex, item).catch(() => undefined);
   }
 
   private async finishResends(groupIdHex: string): Promise<void> {
@@ -1762,13 +1771,14 @@ export class ChatEngine {
     await this.updateReceiptInternal(conv.conversationId, msg.messageId, 'sent');
   }
 
+  /** Resolves to false when the message was only kept until its Welcome. */
   private async processApplicationEnvelope(
     groupIdHex: string,
     senderDeviceId: string,
     envelopeId: string,
     ciphertext: Uint8Array,
     receivedAt: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const saved = this.findSavedByEnvelope(groupIdHex, envelopeId);
     if (saved !== undefined) {
       if (saved.systemEvent !== undefined) {
@@ -1776,7 +1786,7 @@ export class ChatEngine {
         await this.reloadConversationInternal(saved.conversationId);
       }
       await this.sendDeliveredReceipt(saved);
-      return;
+      return true;
     }
 
     let decrypted: DecryptedMessage;
@@ -1791,7 +1801,7 @@ export class ChatEngine {
           ciphertext,
           receivedAt,
         });
-        return;
+        return false;
       }
       throw err;
     }
@@ -1799,6 +1809,7 @@ export class ChatEngine {
     await this.handleDecryptedMessage(groupIdHex, senderDeviceId, envelopeId, decrypted, receivedAt);
     // Saved after the message: if the app dies in between, the envelope can still be decrypted again.
     await this.persistMlsState();
+    return true;
   }
 
   /** The message this envelope already brought, when only what follows saving it was left unfinished. */
