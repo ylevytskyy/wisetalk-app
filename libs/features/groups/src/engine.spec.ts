@@ -895,6 +895,21 @@ describe('GroupsEngine', () => {
       },
     );
 
+    it('tells the caller that a new own device is not ready even behind an unanswered change', async () => {
+      const ctx = await setupGroup();
+      ctx.sleep.mockImplementation(() => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 1)));
+      ctx.groupsApi.removeOwnDevice = vi.fn(async () => {
+        throw lost();
+      });
+      await ctx.engine.removeOwnDeviceFromAllGroups('dev-bob', ctx.fake.bobPub);
+      ctx.keysApi.claim = vi.fn(async () => {
+        throw new Error('no key package yet');
+      });
+
+      await expect(ctx.engine.addOwnDeviceToAllGroups('dev-tablet')).rejects.toThrow('KEY_PACKAGE_NOT_READY');
+      ctx.engine.stop();
+    });
+
     it('keeps an unanswered join on stop()', async () => {
       const ctx = await setupGroup();
       const { inviteUrl } = await ctx.engine.createInviteLink(ctx.cid);

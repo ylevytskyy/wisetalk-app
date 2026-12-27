@@ -518,17 +518,23 @@ export class GroupsEngine {
     const groups = allConvs.filter((c) => c.kind === 'group' && !c.group?.removed);
     for (const conv of groups) {
       const groupIdBytes = hexToBytes(conv.conversationId);
+      const claimKeyPackage = async () => {
+        const token = await this.getAccessToken();
+        try {
+          return (await this.keysApi.claim(token, targetDeviceId)).package;
+        } catch (claimErr) {
+          throw Object.assign(new Error('KEY_PACKAGE_NOT_READY'), { cause: claimErr, retryableKeyPackage: true });
+        }
+      };
       try {
+        // Claimed before the change may move to the background: the caller tries again until the device is ready.
+        let claimed: Uint8Array | undefined = await claimKeyPackage();
         const change = this.withEpochConflictRetry(conv.conversationId, async () => {
+          const keyPackage = claimed ?? (await claimKeyPackage());
+          claimed = undefined;
           const token = await this.getAccessToken();
-          let claimed: { package: Uint8Array };
-          try {
-            claimed = await this.keysApi.claim(token, targetDeviceId);
-          } catch (claimErr) {
-            throw Object.assign(new Error('KEY_PACKAGE_NOT_READY'), { cause: claimErr, retryableKeyPackage: true });
-          }
           const expectedEpoch = await this.crypto.groupEpoch(groupIdBytes);
-          const staged = await this.crypto.stageAddMembers(groupIdBytes, [claimed.package]);
+          const staged = await this.crypto.stageAddMembers(groupIdBytes, [keyPackage]);
           const request = {
             targetDeviceId,
             expectedEpoch,
