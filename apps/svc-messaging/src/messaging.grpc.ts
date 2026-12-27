@@ -12,6 +12,8 @@ import {
   type CreateConversationResponse,
   type FetchMailboxRequest,
   type FetchMailboxResponse,
+  type FindAcceptedCommitRequest,
+  type FindAcceptedCommitResponse,
   type ListConversationMembersRequest,
   type ListConversationMembersResponse,
   type ListConversationPeersRequest,
@@ -143,8 +145,23 @@ export class MessagingGrpc implements OnModuleInit {
               addMembers: req.addMembers.map((m) => ({ deviceId: m.deviceId, accountId: m.accountId })),
               removeDeviceIds: req.removeDeviceIds,
               callerService: req.callerService,
+              requestDigest: req.requestDigest === undefined ? undefined : Buffer.from(req.requestDigest),
             }),
           ),
+      ),
+      findAcceptedCommit: unary(
+        (req: FindAcceptedCommitRequest): Promise<FindAcceptedCommitResponse> =>
+          mapped(async () => {
+            const found = await this.conversations.findAcceptedCommit({
+              conversationId: req.conversationId,
+              senderDeviceId: req.senderDeviceId,
+              envelopeId: req.envelopeId,
+              requestDigest: Buffer.from(req.requestDigest),
+            });
+            return found === undefined
+              ? { accepted: false, epoch: 0, members: [], joinedLaterDeviceIds: [] }
+              : { accepted: true, ...found };
+          }),
       ),
       sendEnvelope: unary(
         (req: SendEnvelopeRequest): Promise<SendEnvelopeResponse> =>

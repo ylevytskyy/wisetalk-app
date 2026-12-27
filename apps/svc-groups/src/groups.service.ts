@@ -14,6 +14,7 @@ import {
 import type { GroupsCallsGateway } from './calls.client';
 import type { GroupsIdentityGateway, IdentityDeviceInfo } from './identity.client';
 import type {
+  AcceptedGroupCommit,
   GroupsMessagingGateway,
   MessagingDeviceInput,
   MessagingTargetedEnvelopeInput,
@@ -206,6 +207,33 @@ function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
+/** Replaces every Buffer with its SHA-256 and orders object keys, so that equal requests serialise equally. */
+function canonical(value: unknown): unknown {
+  if (Buffer.isBuffer(value)) return createHash('sha256').update(value).digest('hex');
+  if (Array.isArray(value)) return value.map(canonical);
+  if (typeof value === 'object' && value !== null) {
+    return Object.entries(value)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, item]) => [key, canonical(item)]);
+  }
+  return value;
+}
+
+/** Names one group change: the operation, who asked for it, and everything they asked for. */
+function digestRequest(operation: string, input: object): Buffer {
+  return createHash('sha256').update(JSON.stringify([operation, canonical(input)])).digest();
+}
+
+/** True when the account joined again after the accepted change that took it out of the group. */
+function hasReturned(accepted: AcceptedGroupCommit | undefined, accountId: string): boolean {
+  return accepted?.members.some((m) => m.accountId === accountId && accepted.joinedLaterDeviceIds.includes(m.deviceId)) ?? false;
+}
+
+/** False when the account left again after the accepted change that brought it into the group. */
+function isStillMember(accepted: AcceptedGroupCommit | undefined, accountId: string): boolean {
+  return accepted === undefined || accepted.members.some((m) => m.accountId === accountId);
+}
+
 function assertSafeNonNegativeInt(value: number): void {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new GroupsError('INVALID_REQUEST');
@@ -276,6 +304,41 @@ export class GroupsService {
     if (rows.length === 0) return undefined;
     if (rows[0]!.conversation_id !== conversationId) throw new GroupsError('INVALID_REQUEST');
     return Number(rows[0]!.result_epoch);
+  }
+
+  /**
+   * Finds a change svc-messaging accepted but this service did not record, because the step after it failed.
+   * The digest covers the whole request, and svc-messaging accepts commits only after the checks below passed,
+   * so a match needs no second check: only the record is missing. Any other request takes the normal path.
+   */
+  private findUnrecorded(
+    conversationId: string,
+    senderDeviceId: string,
+    envelopeId: string,
+    requestDigest: Buffer,
+  ): Promise<AcceptedGroupCommit | undefined> {
+    return this.messaging.findAcceptedCommit({ conversationId, senderDeviceId, envelopeId, requestDigest });
+  }
+
+  /**
+   * Locks the group and marks the commit as recorded. Returns false when it already was: the caller must then
+   * change nothing. The lock comes first, or two changes of one group could deadlock on its row.
+   */
+  private async markRecorded(
+    client: PoolClient,
+    envelopeId: string,
+    conversationId: string,
+    epoch: number,
+    now: Date,
+  ): Promise<boolean> {
+    await client.query(`SELECT conversation_id FROM groups.groups WHERE conversation_id = $1 FOR UPDATE`, [conversationId]);
+    const res = await client.query(
+      `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (envelope_id) DO NOTHING`,
+      [envelopeId, conversationId, epoch, now],
+    );
+    return res.rowCount === 1;
   }
 
   private async loadGroupAndActorRole(
@@ -485,36 +548,45 @@ export class GroupsService {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    const { role } = await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
-    if (role !== 'ADMIN') throw new GroupsError('ADMIN_REQUIRED');
+    const requestDigest = digestRequest('addMembers', input);
+    const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
+    if (accepted === undefined) {
+      const { role } = await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
+      if (role !== 'ADMIN') throw new GroupsError('ADMIN_REQUIRED');
 
-    const activeMembersRes = await this.pool.query<{ account_id: string }>(
-      `SELECT account_id FROM groups.members WHERE conversation_id = $1 AND removed_at IS NULL`,
-      [input.conversationId],
-    );
-    const projectedAccounts = new Set(activeMembersRes.rows.map((r) => r.account_id));
-    for (const m of input.addMembers) projectedAccounts.add(m.accountId);
-    if (projectedAccounts.size > MAX_GROUP_ACCOUNTS) throw new GroupsError('GROUP_SIZE_LIMIT');
+      const activeMembersRes = await this.pool.query<{ account_id: string }>(
+        `SELECT account_id FROM groups.members WHERE conversation_id = $1 AND removed_at IS NULL`,
+        [input.conversationId],
+      );
+      const projectedAccounts = new Set(activeMembersRes.rows.map((r) => r.account_id));
+      for (const m of input.addMembers) projectedAccounts.add(m.accountId);
+      if (projectedAccounts.size > MAX_GROUP_ACCOUNTS) throw new GroupsError('GROUP_SIZE_LIMIT');
 
-    const currentDevices = await this.messaging.listConversationMembers(input.conversationId, input.actorDeviceId);
-    const projectedDevices = new Set(currentDevices.map((d) => d.deviceId));
-    for (const m of input.addMembers) projectedDevices.add(m.deviceId);
-    if (projectedDevices.size > MAX_GROUP_DEVICES) throw new GroupsError('GROUP_SIZE_LIMIT');
+      const currentDevices = await this.messaging.listConversationMembers(input.conversationId, input.actorDeviceId);
+      const projectedDevices = new Set(currentDevices.map((d) => d.deviceId));
+      for (const m of input.addMembers) projectedDevices.add(m.deviceId);
+      if (projectedDevices.size > MAX_GROUP_DEVICES) throw new GroupsError('GROUP_SIZE_LIMIT');
+    }
 
-    const committed = await this.messaging.submitGroupCommit({
-      conversationId: input.conversationId,
-      senderDeviceId: input.actorDeviceId,
-      expectedEpoch: input.expectedEpoch,
-      envelopeId: input.envelopeId,
-      commitPayload,
-      welcomes,
-      addMembers: input.addMembers,
-      removeDeviceIds: [],
-    });
+    const committed =
+      accepted !== undefined
+        ? { conversationId: input.conversationId, epoch: accepted.epoch, deliveredCount: 0 }
+        : await this.messaging.submitGroupCommit({
+          conversationId: input.conversationId,
+          senderDeviceId: input.actorDeviceId,
+          expectedEpoch: input.expectedEpoch,
+          envelopeId: input.envelopeId,
+          commitPayload,
+          welcomes,
+          addMembers: input.addMembers,
+          removeDeviceIds: [],
+          requestDigest,
+        });
 
     const now = new Date(this.now());
-    const addedAccountIds = [...new Set(input.addMembers.map((m) => m.accountId))];
+    const addedAccountIds = [...new Set(input.addMembers.map((m) => m.accountId))].filter((id) => isStillMember(accepted, id));
     await this.withTx(async (client) => {
+      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
@@ -530,12 +602,6 @@ export class GroupsService {
           [input.conversationId, accountId, now],
         );
       }
-      await client.query(
-        `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (envelope_id) DO NOTHING`,
-        [input.envelopeId, input.conversationId, committed.epoch, now],
-      );
     });
 
     return committed;
@@ -561,55 +627,60 @@ export class GroupsService {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    const { role } = await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
-    if (role !== 'ADMIN') throw new GroupsError('ADMIN_REQUIRED');
+    const requestDigest = digestRequest('removeMember', input);
+    const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
+    if (accepted === undefined) {
+      const { role } = await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
+      if (role !== 'ADMIN') throw new GroupsError('ADMIN_REQUIRED');
 
-    const targetRes = await this.pool.query<{ account_id: string }>(
-      `SELECT account_id FROM groups.members WHERE conversation_id = $1 AND account_id = $2 AND removed_at IS NULL`,
-      [input.conversationId, input.targetAccountId],
-    );
-    if (targetRes.rows.length === 0) throw new GroupsError('NOT_A_MEMBER');
+      const targetRes = await this.pool.query<{ account_id: string }>(
+        `SELECT account_id FROM groups.members WHERE conversation_id = $1 AND account_id = $2 AND removed_at IS NULL`,
+        [input.conversationId, input.targetAccountId],
+      );
+      if (targetRes.rows.length === 0) throw new GroupsError('NOT_A_MEMBER');
 
-    const currentDevices = await this.messaging.listConversationMembers(input.conversationId, input.actorDeviceId);
-    const targetDeviceIds = new Set(
-      currentDevices.filter((d) => d.accountId === input.targetAccountId).map((d) => d.deviceId),
-    );
-    for (const deviceId of input.removeDeviceIds) {
-      if (!targetDeviceIds.has(deviceId)) {
-        throw new GroupsError('INVALID_REQUEST');
+      const currentDevices = await this.messaging.listConversationMembers(input.conversationId, input.actorDeviceId);
+      const targetDeviceIds = new Set(
+        currentDevices.filter((d) => d.accountId === input.targetAccountId).map((d) => d.deviceId),
+      );
+      for (const deviceId of input.removeDeviceIds) {
+        if (!targetDeviceIds.has(deviceId)) {
+          throw new GroupsError('INVALID_REQUEST');
+        }
       }
     }
 
-    const committed = await this.messaging.submitGroupCommit({
-      conversationId: input.conversationId,
-      senderDeviceId: input.actorDeviceId,
-      expectedEpoch: input.expectedEpoch,
-      envelopeId: input.envelopeId,
-      commitPayload,
-      welcomes: [],
-      addMembers: [],
-      removeDeviceIds: input.removeDeviceIds,
-    });
+    const committed =
+      accepted !== undefined
+        ? { conversationId: input.conversationId, epoch: accepted.epoch, deliveredCount: 0 }
+        : await this.messaging.submitGroupCommit({
+          conversationId: input.conversationId,
+          senderDeviceId: input.actorDeviceId,
+          expectedEpoch: input.expectedEpoch,
+          envelopeId: input.envelopeId,
+          commitPayload,
+          welcomes: [],
+          addMembers: [],
+          removeDeviceIds: input.removeDeviceIds,
+          requestDigest,
+        });
 
     const now = new Date(this.now());
+    const returned = hasReturned(accepted, input.targetAccountId);
     await this.withTx(async (client) => {
-      await client.query(
-        `UPDATE groups.members SET removed_at = $3 WHERE conversation_id = $1 AND account_id = $2`,
-        [input.conversationId, input.targetAccountId, now],
-      );
+      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
       );
+      if (returned) return;
       await client.query(
-        `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (envelope_id) DO NOTHING`,
-        [input.envelopeId, input.conversationId, committed.epoch, now],
+        `UPDATE groups.members SET removed_at = $3 WHERE conversation_id = $1 AND account_id = $2`,
+        [input.conversationId, input.targetAccountId, now],
       );
     });
 
-    await this.calls?.evictParticipants(input.conversationId, input.removeDeviceIds, 'removed');
+    if (!returned) await this.calls?.evictParticipants(input.conversationId, input.removeDeviceIds, 'removed');
 
     return committed;
   }
@@ -629,29 +700,43 @@ export class GroupsService {
       return { conversationId: input.conversationId, epoch: existingEpoch, promotedAdminAccountId: '', groupClosed: false };
     }
 
-    const { group } = await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
+    const requestDigest = digestRequest('leaveGroup', input);
+    // The last member may leave without a commit; then svc-messaging was not asked.
+    const accepted =
+      input.commitPayload.length > 0
+        ? await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest)
+        : undefined;
 
     const removeDeviceIds = input.removeDeviceIds.length > 0 ? input.removeDeviceIds : [input.actorDeviceId];
-    const currentDevices = await this.messaging.listConversationMembers(input.conversationId, input.actorDeviceId);
-    const actorDeviceIds = new Set(
-      currentDevices.filter((d) => d.accountId === input.actorAccountId).map((d) => d.deviceId),
-    );
-    for (const deviceId of removeDeviceIds) {
-      if (!actorDeviceIds.has(deviceId)) {
-        throw new GroupsError('INVALID_REQUEST');
+    let resultEpoch: number;
+    let nextGroupInfo: Buffer | undefined;
+    let hasOthers = false;
+    if (accepted !== undefined) {
+      resultEpoch = accepted.epoch;
+      nextGroupInfo = assertPayload(input.groupInfo, MAX_GROUP_INFO_BYTES);
+    } else {
+      const { group } = await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
+      resultEpoch = Number(group.current_epoch);
+
+      const currentDevices = await this.messaging.listConversationMembers(input.conversationId, input.actorDeviceId);
+      const actorDeviceIds = new Set(
+        currentDevices.filter((d) => d.accountId === input.actorAccountId).map((d) => d.deviceId),
+      );
+      for (const deviceId of removeDeviceIds) {
+        if (!actorDeviceIds.has(deviceId)) {
+          throw new GroupsError('INVALID_REQUEST');
+        }
       }
+
+      const othersRes = await this.pool.query<{ account_id: string }>(
+        `SELECT account_id FROM groups.members
+         WHERE conversation_id = $1 AND account_id <> $2 AND removed_at IS NULL`,
+        [input.conversationId, input.actorAccountId],
+      );
+      hasOthers = othersRes.rows.length > 0;
     }
 
-    const othersRes = await this.pool.query<{ account_id: string }>(
-      `SELECT account_id FROM groups.members
-       WHERE conversation_id = $1 AND account_id <> $2 AND removed_at IS NULL`,
-      [input.conversationId, input.actorAccountId],
-    );
-    const hasOthers = othersRes.rows.length > 0;
-
-    let resultEpoch = Number(group.current_epoch);
-    let nextGroupInfo: Buffer | undefined;
-    if (hasOthers || input.commitPayload.length > 0) {
+    if (accepted === undefined && (hasOthers || input.commitPayload.length > 0)) {
       const commitPayload = assertPayload(input.commitPayload, MAX_COMMIT_WELCOME_BYTES);
       nextGroupInfo = assertPayload(input.groupInfo, MAX_GROUP_INFO_BYTES);
       const committed = await this.messaging.submitGroupCommit({
@@ -663,6 +748,7 @@ export class GroupsService {
         welcomes: [],
         addMembers: [],
         removeDeviceIds,
+        requestDigest,
       });
       resultEpoch = committed.epoch;
     }
@@ -670,11 +756,11 @@ export class GroupsService {
     const now = new Date(this.now());
     let promotedAdminAccountId = '';
     let groupClosed = false;
+    const returned = hasReturned(accepted, input.actorAccountId);
 
     await this.withTx(async (client) => {
-      await client.query(`SELECT conversation_id FROM groups.groups WHERE conversation_id = $1 FOR UPDATE`, [
-        input.conversationId,
-      ]);
+      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, resultEpoch, now))) return;
+      if (returned) return;
       await client.query(
         `UPDATE groups.members SET removed_at = $3 WHERE conversation_id = $1 AND account_id = $2`,
         [input.conversationId, input.actorAccountId, now],
@@ -715,16 +801,9 @@ export class GroupsService {
           [input.conversationId, resultEpoch, nextGroupInfo ?? null],
         );
       }
-
-      await client.query(
-        `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (envelope_id) DO NOTHING`,
-        [input.envelopeId, input.conversationId, resultEpoch, now],
-      );
     });
 
-    await this.calls?.evictParticipants(input.conversationId, removeDeviceIds, 'left_group');
+    if (!returned) await this.calls?.evictParticipants(input.conversationId, removeDeviceIds, 'left_group');
 
     return {
       conversationId: input.conversationId,
@@ -820,30 +899,33 @@ export class GroupsService {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
+    const requestDigest = digestRequest('submitGroupCommit', input);
+    const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
+    if (accepted === undefined) {
+      await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
+    }
 
-    const committed = await this.messaging.submitGroupCommit({
-      conversationId: input.conversationId,
-      senderDeviceId: input.actorDeviceId,
-      expectedEpoch: input.expectedEpoch,
-      envelopeId: input.envelopeId,
-      commitPayload,
-      welcomes: [],
-      addMembers: [],
-      removeDeviceIds: [],
-    });
+    const committed =
+      accepted !== undefined
+        ? { conversationId: input.conversationId, epoch: accepted.epoch, deliveredCount: 0 }
+        : await this.messaging.submitGroupCommit({
+          conversationId: input.conversationId,
+          senderDeviceId: input.actorDeviceId,
+          expectedEpoch: input.expectedEpoch,
+          envelopeId: input.envelopeId,
+          commitPayload,
+          welcomes: [],
+          addMembers: [],
+          removeDeviceIds: [],
+          requestDigest,
+        });
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
+      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
-      );
-      await client.query(
-        `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (envelope_id) DO NOTHING`,
-        [input.envelopeId, input.conversationId, committed.epoch, now],
       );
     });
 
@@ -881,43 +963,46 @@ export class GroupsService {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
+    const requestDigest = digestRequest('addOwnDevice', input);
+    const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
+    if (accepted === undefined) {
+      await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
 
-    // Verify targetDeviceId is an active device of actorAccountId (non-admin can only add own devices).
-    const devicesByAccount = await this.identity.listAccountDevicesWithKeys([input.actorAccountId]);
-    const ownDevices = devicesByAccount.get(input.actorAccountId) ?? [];
-    if (!ownDevices.some((d) => d.deviceId === input.targetDeviceId)) {
-      throw new GroupsError('NOT_A_MEMBER');
+      // Verify targetDeviceId is an active device of actorAccountId (non-admin can only add own devices).
+      const devicesByAccount = await this.identity.listAccountDevicesWithKeys([input.actorAccountId]);
+      const ownDevices = devicesByAccount.get(input.actorAccountId) ?? [];
+      if (!ownDevices.some((d) => d.deviceId === input.targetDeviceId)) {
+        throw new GroupsError('NOT_A_MEMBER');
+      }
     }
 
-    const committed = await this.messaging.submitGroupCommit({
-      conversationId: input.conversationId,
-      senderDeviceId: input.actorDeviceId,
-      expectedEpoch: input.expectedEpoch,
-      envelopeId: input.envelopeId,
-      commitPayload,
-      welcomes: [
-        {
-          envelopeId: input.welcome.envelopeId,
-          recipientDeviceId: input.targetDeviceId,
-          payload: welcomePayload,
-        },
-      ],
-      addMembers: [{ deviceId: input.targetDeviceId, accountId: input.actorAccountId }],
-      removeDeviceIds: [],
-    });
+    const committed =
+      accepted !== undefined
+        ? { conversationId: input.conversationId, epoch: accepted.epoch, deliveredCount: 0 }
+        : await this.messaging.submitGroupCommit({
+          conversationId: input.conversationId,
+          senderDeviceId: input.actorDeviceId,
+          expectedEpoch: input.expectedEpoch,
+          envelopeId: input.envelopeId,
+          commitPayload,
+          welcomes: [
+            {
+              envelopeId: input.welcome.envelopeId,
+              recipientDeviceId: input.targetDeviceId,
+              payload: welcomePayload,
+            },
+          ],
+          addMembers: [{ deviceId: input.targetDeviceId, accountId: input.actorAccountId }],
+          removeDeviceIds: [],
+          requestDigest,
+        });
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
+      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
-      );
-      await client.query(
-        `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (envelope_id) DO NOTHING`,
-        [input.envelopeId, input.conversationId, committed.epoch, now],
       );
     });
 
@@ -951,37 +1036,40 @@ export class GroupsService {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
+    const requestDigest = digestRequest('removeOwnDevice', input);
+    const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
+    if (accepted === undefined) {
+      await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
 
-    // Verify ownership via svc-messaging.listConversationMembers so already-revoked devices (self-logout) can still be removed.
-    const currentMembers = await this.messaging.listConversationMembers(input.conversationId, input.actorDeviceId);
-    const targetMember = currentMembers.find((m) => m.deviceId === input.targetDeviceId);
-    if (targetMember === undefined || targetMember.accountId !== input.actorAccountId) {
-      throw new GroupsError('NOT_A_MEMBER');
+      // Verify ownership via svc-messaging.listConversationMembers so already-revoked devices (self-logout) can still be removed.
+      const currentMembers = await this.messaging.listConversationMembers(input.conversationId, input.actorDeviceId);
+      const targetMember = currentMembers.find((m) => m.deviceId === input.targetDeviceId);
+      if (targetMember === undefined || targetMember.accountId !== input.actorAccountId) {
+        throw new GroupsError('NOT_A_MEMBER');
+      }
     }
 
-    const committed = await this.messaging.submitGroupCommit({
-      conversationId: input.conversationId,
-      senderDeviceId: input.actorDeviceId,
-      expectedEpoch: input.expectedEpoch,
-      envelopeId: input.envelopeId,
-      commitPayload,
-      welcomes: [],
-      addMembers: [],
-      removeDeviceIds: [input.targetDeviceId],
-    });
+    const committed =
+      accepted !== undefined
+        ? { conversationId: input.conversationId, epoch: accepted.epoch, deliveredCount: 0 }
+        : await this.messaging.submitGroupCommit({
+          conversationId: input.conversationId,
+          senderDeviceId: input.actorDeviceId,
+          expectedEpoch: input.expectedEpoch,
+          envelopeId: input.envelopeId,
+          commitPayload,
+          welcomes: [],
+          addMembers: [],
+          removeDeviceIds: [input.targetDeviceId],
+          requestDigest,
+        });
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
+      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
-      );
-      await client.query(
-        `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (envelope_id) DO NOTHING`,
-        [input.envelopeId, input.conversationId, committed.epoch, now],
       );
     });
 
@@ -1148,38 +1236,47 @@ export class GroupsService {
     const nowMs = this.now();
     assertInviteActive(invite, group.closed_at !== null, nowMs);
 
-    const activeRes = await this.pool.query<{ account_id: string }>(
-      `SELECT account_id FROM groups.members WHERE conversation_id = $1 AND removed_at IS NULL`,
-      [group.conversation_id],
-    );
-    const activeAccounts = new Set(activeRes.rows.map((r) => r.account_id));
-    if (!activeAccounts.has(input.joinerAccountId) && activeAccounts.size + 1 > MAX_GROUP_ACCOUNTS) {
-      throw new GroupsError('GROUP_SIZE_LIMIT');
+    const requestDigest = digestRequest('joinByInviteLink', input);
+    const accepted = await this.findUnrecorded(group.conversation_id, input.joinerDeviceId, input.envelopeId, requestDigest);
+    if (accepted === undefined) {
+      const activeRes = await this.pool.query<{ account_id: string }>(
+        `SELECT account_id FROM groups.members WHERE conversation_id = $1 AND removed_at IS NULL`,
+        [group.conversation_id],
+      );
+      const activeAccounts = new Set(activeRes.rows.map((r) => r.account_id));
+      if (!activeAccounts.has(input.joinerAccountId) && activeAccounts.size + 1 > MAX_GROUP_ACCOUNTS) {
+        throw new GroupsError('GROUP_SIZE_LIMIT');
+      }
+
+      // Check device cap using active accounts' live devices from svc-identity.
+      const existingDevicesByAccount = await this.identity.listAccountDevicesWithKeys([...activeAccounts]);
+      const projectedDevices = new Set<string>([input.joinerDeviceId]);
+      for (const devices of existingDevicesByAccount.values()) {
+        for (const d of devices) projectedDevices.add(d.deviceId);
+      }
+      if (projectedDevices.size > MAX_GROUP_DEVICES) {
+        throw new GroupsError('GROUP_SIZE_LIMIT');
+      }
     }
 
-    // Check device cap using active accounts' live devices from svc-identity.
-    const existingDevicesByAccount = await this.identity.listAccountDevicesWithKeys([...activeAccounts]);
-    const projectedDevices = new Set<string>([input.joinerDeviceId]);
-    for (const devices of existingDevicesByAccount.values()) {
-      for (const d of devices) projectedDevices.add(d.deviceId);
-    }
-    if (projectedDevices.size > MAX_GROUP_DEVICES) {
-      throw new GroupsError('GROUP_SIZE_LIMIT');
-    }
-
-    const committed = await this.messaging.submitGroupCommit({
-      conversationId: group.conversation_id,
-      senderDeviceId: input.joinerDeviceId,
-      expectedEpoch: input.expectedEpoch,
-      envelopeId: input.envelopeId,
-      commitPayload,
-      welcomes: [],
-      addMembers: [{ accountId: input.joinerAccountId, deviceId: input.joinerDeviceId }],
-      removeDeviceIds: [],
-    });
+    const committed =
+      accepted !== undefined
+        ? { conversationId: group.conversation_id, epoch: accepted.epoch, deliveredCount: 0 }
+        : await this.messaging.submitGroupCommit({
+          conversationId: group.conversation_id,
+          senderDeviceId: input.joinerDeviceId,
+          expectedEpoch: input.expectedEpoch,
+          envelopeId: input.envelopeId,
+          commitPayload,
+          welcomes: [],
+          addMembers: [{ accountId: input.joinerAccountId, deviceId: input.joinerDeviceId }],
+          removeDeviceIds: [],
+          requestDigest,
+        });
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
+      if (!(await this.markRecorded(client, input.envelopeId, group.conversation_id, committed.epoch, now))) return;
       const inviteUpdate = await client.query(
         `UPDATE groups.invites
          SET use_count = use_count + 1
@@ -1204,6 +1301,7 @@ export class GroupsService {
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [group.conversation_id, committed.epoch, groupInfo],
       );
+      if (!isStillMember(accepted, input.joinerAccountId)) return;
       await client.query(
         `INSERT INTO groups.members (conversation_id, account_id, role, joined_at, removed_at)
          VALUES ($1, $2, 'MEMBER', $3, NULL)
@@ -1212,12 +1310,6 @@ export class GroupsService {
              joined_at = CASE WHEN groups.members.removed_at IS NULL THEN groups.members.joined_at ELSE EXCLUDED.joined_at END,
              removed_at = NULL`,
         [group.conversation_id, input.joinerAccountId, now],
-      );
-      await client.query(
-        `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (envelope_id) DO NOTHING`,
-        [input.envelopeId, group.conversation_id, committed.epoch, now],
       );
     });
 

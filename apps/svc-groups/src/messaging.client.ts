@@ -4,6 +4,7 @@ import {
   ConversationKind,
   MessagingServiceClient,
   type CreateConversationResponse,
+  type FindAcceptedCommitResponse,
   type ListConversationMembersResponse,
   type SubmitCommitResponse,
 } from '@wisetalk/contracts-proto';
@@ -25,6 +26,15 @@ export interface MessagingTargetedEnvelopeInput {
   payload: Buffer;
 }
 
+/** A commit svc-messaging accepted earlier for exactly the same request. */
+export interface AcceptedGroupCommit {
+  epoch: number;
+  /** Member devices now, which may differ from those right after the commit. */
+  members: MessagingDeviceInput[];
+  /** Those of `members` that joined after the commit. */
+  joinedLaterDeviceIds: string[];
+}
+
 export interface GroupsMessagingGateway {
   createGroupConversation(input: {
     conversationId: string;
@@ -44,7 +54,15 @@ export interface GroupsMessagingGateway {
     welcomes: MessagingTargetedEnvelopeInput[];
     addMembers: MessagingDeviceInput[];
     removeDeviceIds: string[];
+    requestDigest: Buffer;
   }): Promise<{ conversationId: string; epoch: number; deliveredCount: number }>;
+
+  findAcceptedCommit(input: {
+    conversationId: string;
+    senderDeviceId: string;
+    envelopeId: string;
+    requestDigest: Buffer;
+  }): Promise<AcceptedGroupCommit | undefined>;
 
   listConversationMembers(conversationId: string, requesterDeviceId: string): Promise<MessagingDeviceInput[]>;
 }
@@ -127,6 +145,7 @@ export class GroupsMessagingClient implements GroupsMessagingGateway, OnApplicat
     welcomes: MessagingTargetedEnvelopeInput[];
     addMembers: MessagingDeviceInput[];
     removeDeviceIds: string[];
+    requestDigest: Buffer;
   }): Promise<{ conversationId: string; epoch: number; deliveredCount: number }> {
     try {
       const res = await callTraced<SubmitCommitResponse>(
@@ -143,6 +162,7 @@ export class GroupsMessagingClient implements GroupsMessagingGateway, OnApplicat
               addMembers: input.addMembers,
               removeDeviceIds: input.removeDeviceIds,
               callerService: CALLER_SERVICE,
+              requestDigest: input.requestDigest,
             },
             metadata,
             { deadline: this.deadline() },
@@ -151,6 +171,25 @@ export class GroupsMessagingClient implements GroupsMessagingGateway, OnApplicat
         { audience: AUDIENCE },
       );
       return { conversationId: res.conversationId, epoch: res.epoch, deliveredCount: res.deliveredCount };
+    } catch (err) {
+      mapMessagingError(err);
+    }
+  }
+
+  async findAcceptedCommit(input: {
+    conversationId: string;
+    senderDeviceId: string;
+    envelopeId: string;
+    requestDigest: Buffer;
+  }): Promise<AcceptedGroupCommit | undefined> {
+    try {
+      const res = await callTraced<FindAcceptedCommitResponse>(
+        'wisetalk.messaging.v1.MessagingService/FindAcceptedCommit',
+        (metadata, cb) => this.client.findAcceptedCommit(input, metadata, { deadline: this.deadline() }, cb),
+        { audience: AUDIENCE },
+      );
+      if (!res.accepted) return undefined;
+      return { epoch: res.epoch, members: res.members, joinedLaterDeviceIds: res.joinedLaterDeviceIds };
     } catch (err) {
       mapMessagingError(err);
     }

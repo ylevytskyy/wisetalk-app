@@ -13,6 +13,7 @@ import {
   type CreateConversationRequest,
   type GetDeviceKeyRequest,
   type ListAccountDevicesRequest,
+  type FindAcceptedCommitRequest,
   type ListConversationMembersRequest,
   type SubmitCommitRequest,
 } from '@wisetalk/contracts-proto';
@@ -87,6 +88,7 @@ describe('GroupsService over gRPC', () => {
 
     const convState = new Map<string, { epoch: number; members: Map<string, string> }>();
     const seenCallerServices: string[] = [];
+    const acceptedCommits = new Map<string, { epoch: number; digest: Buffer }>();
 
     messagingHost = new GrpcServerHost({ address: '127.0.0.1:0', internalAuthAudience: 'svc-messaging' });
     messagingHost.addService(MessagingServiceService, {
@@ -105,7 +107,14 @@ describe('GroupsService over gRPC', () => {
         conv.epoch += 1;
         for (const m of req.addMembers) conv.members.set(m.deviceId, m.accountId);
         for (const d of req.removeDeviceIds) conv.members.delete(d);
+        acceptedCommits.set(req.envelopeId, { epoch: conv.epoch, digest: Buffer.from(req.requestDigest!) });
         return { conversationId: req.conversationId, epoch: conv.epoch, deliveredCount: conv.members.size };
+      }),
+      findAcceptedCommit: unary(async (req: FindAcceptedCommitRequest) => {
+        const known = acceptedCommits.get(req.envelopeId);
+        return known === undefined || !known.digest.equals(Buffer.from(req.requestDigest))
+          ? { accepted: false, epoch: 0, members: [], joinedLaterDeviceIds: [] }
+          : { accepted: true, epoch: known.epoch, members: [], joinedLaterDeviceIds: [] };
       }),
       listConversationMembers: unary(async (req: ListConversationMembersRequest) => {
         const conv = convState.get(req.conversationId);
@@ -289,7 +298,7 @@ describe('GroupsService over gRPC', () => {
     );
     expect(removed.epoch).toBe(5);
 
-    const left = await callUnary((cb) =>
+    const leave = () => callUnary((cb) =>
       client!.leaveGroup(
         {
           conversationId: convId,
@@ -305,7 +314,12 @@ describe('GroupsService over gRPC', () => {
         cb,
       ),
     );
-    expect(left.epoch).toBe(6);
+    expect((await leave()).epoch).toBe(6);
+
+    // 14. The same LeaveGroup again, as if the groups-side record had failed: svc-messaging answers that it was accepted.
+    const lost = await pg.admin.query(`DELETE FROM groups.commit_idempotency WHERE envelope_id = 'env-leave-alice'`);
+    expect(lost.rowCount).toBe(1);
+    expect((await leave()).epoch).toBe(6);
     expect(seenCallerServices.every((s) => s === 'svc-groups')).toBe(true);
   });
 });

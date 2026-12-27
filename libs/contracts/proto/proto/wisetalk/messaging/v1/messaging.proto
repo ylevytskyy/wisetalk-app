@@ -25,7 +25,13 @@ service MessagingService {
   // SubmitCommit atomically checks expected_epoch (SELECT ... FOR UPDATE), increments epoch
   // on match (or returns EPOCH_CONFLICT on mismatch), applies optional membership changes,
   // and fans out the Commit envelope and any Welcome envelopes to member devices.
+  // A commit accepted with a request_digest is remembered for 30 days: a repeat from the same
+  // sender with the same envelope_id and request_digest gets the first result again.
   rpc SubmitCommit(SubmitCommitRequest) returns (SubmitCommitResponse);
+
+  // FindAcceptedCommit tells svc-groups whether this exact request was already accepted, so it
+  // can finish its own record. The conversation, sender, envelope_id and request_digest must match.
+  rpc FindAcceptedCommit(FindAcceptedCommitRequest) returns (FindAcceptedCommitResponse);
 
   // SendEnvelope verifies sender_device_id membership, enforces per-Device replay protection
   // and the 10,000-row per-Device Mailbox cap (MAILBOX_FULL), persists Mailbox rows with a
@@ -103,12 +109,32 @@ message SubmitCommitRequest {
   // Internal caller authority (e.g. "svc-groups"). Non-svc-groups callers are rejected
   // on kind = 'group' conversations with PERMISSION_DENIED (USE_GROUPS_API).
   optional string caller_service = 9;
+  // SHA-256 of the whole request as the caller authorised it. Opaque here; when omitted, the
+  // commit is not remembered.
+  optional bytes request_digest = 10;
 }
 
 message SubmitCommitResponse {
   string conversation_id = 1;
   uint64 epoch = 2;
   uint32 delivered_count = 3;
+}
+
+message FindAcceptedCommitRequest {
+  string conversation_id = 1;
+  string sender_device_id = 2;
+  string envelope_id = 3;
+  bytes request_digest = 4;
+}
+
+message FindAcceptedCommitResponse {
+  bool accepted = 1;
+  // The rest is set only when accepted.
+  uint64 epoch = 2;
+  // Member devices now, which may differ from those right after the commit.
+  repeated ConversationMember members = 3;
+  // Those of the members that joined after the commit.
+  repeated string joined_later_device_ids = 4;
 }
 
 message SendEnvelopeRequest {

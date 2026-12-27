@@ -268,24 +268,33 @@ describe('MessagingService over gRPC', () => {
     ).toMatchObject({ code: grpc.status.PERMISSION_DENIED, details: 'USE_GROUPS_API' });
 
     // Authorized svc-groups SubmitCommit with 256 KiB Welcome succeeds and advances epoch 1 -> 2
-    const committed = await callUnary((cb) =>
-      c.submitCommit(
-        {
-          conversationId: convId,
-          senderDeviceId: aliceDev,
-          expectedEpoch: 1,
-          envelopeId: randomUUID(),
-          commitPayload: randomBytes(128 * 1024),
-          welcomes: [{ envelopeId: randomUUID(), recipientDeviceId: charlieDev, payload: randomBytes(256 * 1024) }],
-          addMembers: [{ accountId: charlieAcc, deviceId: charlieDev }],
-          removeDeviceIds: [],
-          callerService: 'svc-groups',
-        },
-        md(),
-        cb,
-      ),
-    );
-    expect(committed).toEqual({ conversationId: convId, epoch: 2, deliveredCount: 2 });
+    const request = {
+      conversationId: convId,
+      senderDeviceId: aliceDev,
+      expectedEpoch: 1,
+      envelopeId: randomUUID(),
+      commitPayload: randomBytes(128 * 1024),
+      welcomes: [{ envelopeId: randomUUID(), recipientDeviceId: charlieDev, payload: randomBytes(256 * 1024) }],
+      addMembers: [{ accountId: charlieAcc, deviceId: charlieDev }],
+      removeDeviceIds: [],
+      callerService: 'svc-groups',
+      requestDigest: randomBytes(32),
+    };
+    const { envelopeId, requestDigest } = request;
+    const key = { conversationId: convId, senderDeviceId: aliceDev, envelopeId, requestDigest };
+    const submit = () => callUnary((cb) => c.submitCommit(request, md(), cb));
+    const find = (digest: Buffer) => callUnary((cb) => c.findAcceptedCommit({ ...key, requestDigest: digest }, md(), cb));
+
+    expect(await find(requestDigest)).toMatchObject({ accepted: false });
+    expect(await submit()).toEqual({ conversationId: convId, epoch: 2, deliveredCount: 2 });
+
+    // The same request again gets the first result; FindAcceptedCommit knows it by its digest only
+    expect(await submit()).toEqual({ conversationId: convId, epoch: 2, deliveredCount: 0 });
+    const found = await find(requestDigest);
+    expect(found).toMatchObject({ accepted: true, epoch: 2, joinedLaterDeviceIds: [] });
+    expect(found.members).toHaveLength(3);
+    expect(await find(randomBytes(32))).toMatchObject({ accepted: false, members: [] });
+    expect(await failure(find(randomBytes(8)))).toMatchObject({ code: grpc.status.INVALID_ARGUMENT, details: 'INVALID_REQUEST' });
 
     // ListConversationMembers returns kind=GROUP and currentEpoch=2
     const groupMembersRes = await callUnary((cb) =>
