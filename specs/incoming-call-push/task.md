@@ -1,6 +1,6 @@
 # Task: incoming-call-push
 
-Status: open
+Status: done
 Template: full
 Lane: bug
 Modules: backend, mobile
@@ -21,7 +21,7 @@ A push about a call has the form the phone's call library reads, the app registe
 ## Requirements
 | # | User requirement | Scenario and expected result | Criteria |
 |---|---|---|---|
-| R1 | The app registers the device's push token | Given a signed-in phone, when the app starts or the token changes, then the token is sent to the server for this device; the web file sends nothing (read, not tested) | D1 |
+| R1 | The app registers the device's push token | Given a signed-in phone, when the app starts or the token changes, then the token is sent to the server for this device; on the web nothing is sent | D1 |
 | R2 | The push has the form the library reads | Given an incoming call, when the push is sent through Apple or Google, then it has the envelope and the fields the library requires and no caller name or phone number | D2 |
 | R3 | The bridge uses the events the library has, and the app uses the bridge | Given the library's own JavaScript, when the user answers or declines on the system call screen, then the engine accepts or declines that call; when the call ends elsewhere, the system screen closes | D1, D3 |
 | R4 | A cancelled call does not show "Invalid Call" on an iPhone | Given a cancelled call, when the server sends the cancel, then no call push goes to Apple; Android gets a data message its background task understands | D1, D2 |
@@ -35,8 +35,8 @@ A push about a call has the form the phone's call library reads, the app registe
 | I2 | A captured push keeps its flat form for local checks (output) | `apps/svc-notifications/src/providers/capture.provider.ts` | unchanged | preserved | D2, D5 |
 | I3 | A push holds no names, phone numbers or message text (output) | `apps/svc-notifications/src/payload.ts` | same file | preserved | D2 |
 | I4 | A token refused by Apple or Google is removed (side effect) | `apps/svc-notifications/src/notifications.service.ts` | same file | preserved | D2 |
-| I6 | An iPhone starts its call audio when a call connects (side effect) | `libs/client/calls/src/livekit-adapter.native.ts` | same file, per call; left to the system for calls its screen shows | changed | D1; sound needs a phone |
-| I7 | The old bridge and its tests with a made-up library (state) | `libs/client/calls/src/voip-bridge.native.ts` | `libs/client/calls/src/voip-bridge.ts` | replaced | D1 |
+| I6 | An iPhone starts its call audio when a call connects (side effect) | `libs/client/calls/src/livekit-adapter.native.ts` | same file, per call; left to the system for calls its screen shows | preserved | D1; sound needs a phone |
+| I7 | The old bridge and its tests with a made-up library (state) | `libs/client/calls/src/voip-bridge.native.ts` | `libs/client/calls/src/voip-bridge.ts` | removed | D1; point 3 of the approved request — user: "Так, роби" (2026-12-26) |
 | I5 | A failed push does not fail the call (error) | `apps/svc-calls/src/calls.service.ts` | same file | preserved | D2 |
 
 ## Done criteria
@@ -47,7 +47,7 @@ A push about a call has the form the phone's call library reads, the app registe
 | D3 | The iOS and Android bundles build and hold the call library | `cd apps/mobile && pnpm exec expo export --platform ios --platform android --no-bytecode --output-dir /tmp/wt-native-new && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/ios/*.js && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/android/*.js` | exit 0 | E7 |
 | D4 | Lint passes everywhere, types pass where they passed before | `pnpm nx run-many -t lint -p client-calls svc-notifications svc-calls mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p svc-notifications svc-calls --skip-nx-cache && pnpm nx run client-calls:build --skip-nx-cache` | exit 0 | E8 |
 | D5 | Calls in a browser against the real services still work | `pnpm nx run mobile:calls-e2e --skip-nx-cache` | exit 0 | E9 |
-| D6 | All CI jobs on the pull request pass | `gh pr checks fix/incoming-call-push -R ylevytskyy/wisetalk-app` | exit 0 | O1 |
+| D6 | All CI jobs on the pull request pass | `gh pr checks fix/incoming-call-push -R ylevytskyy/wisetalk-app` | exit 0 | E12 |
 
 ## Checklists
 ### Before the first edit
@@ -63,11 +63,11 @@ A push about a call has the form the phone's call library reads, the app registe
 
 ### Verify
 - [x] Security report lines recorded
-- [ ] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row
+- [x] Every criterion row points at an evidence row that ran its command
+- [x] Refute pass walked this file row by row
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
@@ -82,6 +82,7 @@ A push about a call has the form the phone's call library reads, the app registe
 | E7 | `cd apps/mobile && pnpm exec expo export --platform ios --platform android --no-bytecode --output-dir /tmp/wt-native-new && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/ios/*.js && grep -lq ExpoCallKitTelecom /tmp/wt-native-new/_expo/static/js/android/*.js` | EXEC | VERIFIED | `evidence/d3.log` | 72c577b |
 | E8 | `pnpm nx run-many -t lint -p client-calls svc-notifications svc-calls mobile --skip-nx-cache && pnpm nx run-many -t typecheck -p svc-notifications svc-calls --skip-nx-cache && pnpm nx run client-calls:build --skip-nx-cache` | EXEC | VERIFIED | `evidence/d4.log` | 72c577b |
 | E9 | `pnpm nx run mobile:calls-e2e --skip-nx-cache` | EXEC | VERIFIED | `evidence/d5.log` | 72c577b |
+| E12 | `gh pr checks fix/incoming-call-push -R ylevytskyy/wisetalk-app` | EXEC | VERIFIED | `evidence/d6.log` | the pull request at b426faa |
 | E10 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, dependencies SKIP (none changed), network SKIP (no approved layer named; by hand: requests go through client-api), permissions PASS; by hand: no new environment keys, no server access rule changed, pushes carry no names or numbers |
 
 ## Known limits
@@ -90,18 +91,19 @@ A push about a call has the form the phone's call library reads, the app registe
 - A decline pressed while the app's JavaScript does not run yet does not reach the server: the caller hears ringing until the call times out.
 - A closed app shows "WiseTalk Call", not the caller's name (ADR 0012).
 - A group too large for call pushes sends a plain notification instead, and iPhones do not register for those yet.
+- That the web sends no push token was read in the code, not tested.
 - The type check of `mobile` fails on `main` with the same 32 errors.
 
 ## Criteria changes
-- Task scope: R3 does not hold for an iPhone that is locked when a push starts the closed app, nor for a decline pressed before the app's JavaScript runs (Known limits 2 and 3) — waits for the owner, O2
-- Task scope: Android asks for the microphone and notification permissions, both declared before, right after sign-in instead of never — waits for the owner, O2
+- Task scope: R3 does not hold for an iPhone that is locked when a push starts the closed app, nor for a decline pressed before the app's JavaScript runs (Known limits 2 and 3) — user: "Приймаю" (2026-12-27)
+- Task scope: Android asks for the microphone and notification permissions, both declared before, right after sign-in — user: "Приймаю" (2026-12-27). Corrected after that: the microphone used to be asked at the first call, only the notification permission was never asked
 
 ## Refute pass
-Refute pass: pending · an independent reviewer rejected three versions (a hang-up while connecting left the microphone on; late replies changed the next call; failed calls gave no reason), all fixed, and approved 72c577b
+Refute pass: by independent · report: `evidence/refute.json` · an independent reviewer rejected three versions (a hang-up while connecting left the microphone on; late replies changed the next call; failed calls gave no reason), all fixed, and approved 72c577b
 
 ## Handoff note
 Not from a ticket.
 
 ## Open items and blockers
-- [ ] O1 CI on the pull request — needs: a finished run, from GitHub
-- [ ] O2 both lines under Criteria changes — needs: acceptance, from the owner
+- [x] O1 all CI jobs passed on the pull request at b426faa
+- [x] O2 the owner accepted both lines under Criteria changes on 2026-12-27
