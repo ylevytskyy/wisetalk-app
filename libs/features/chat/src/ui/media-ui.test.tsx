@@ -1,5 +1,6 @@
 import type { CachedMediaEntry, StoredConversation, StoredMediaAttachment, StoredMessage } from '@wisetalk/client-store';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { useState } from 'react';
 
 import { MediaTooLargeError, type MediaDraft } from '../media/preprocess';
 import { createFakeChatEngine, type FakeChatEngine } from '../test-support/fake-chat-engine';
@@ -217,6 +218,135 @@ describe('VoiceRecorder', () => {
     await waitFor(() => expect(cancelSpy).toHaveBeenCalledTimes(1));
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  /** A recorder that starts only when told to, like a browser that asks for the microphone first. */
+  function slowRecorder() {
+    const file: PickedMediaFile = {
+      mediaKind: 'voice',
+      bytes: new Uint8Array([1, 2, 3]),
+      mimeType: 'audio/webm',
+      fileName: 'voice.webm',
+    };
+    const handle = { stop: jest.fn(async () => file), cancel: jest.fn(async () => undefined) };
+    let started: (value: typeof handle) => void = () => undefined;
+    let refused: (reason: Error) => void = () => undefined;
+    const start = jest.fn(
+      () =>
+        new Promise<typeof handle>((resolve, reject) => {
+          started = resolve;
+          refused = reject;
+        }),
+    );
+    return {
+      adapter: { start } satisfies VoiceRecorderAdapter,
+      file,
+      handle,
+      start,
+      ready: () => act(async () => started(handle)),
+      refuse: () => act(async () => refused(new Error('no microphone'))),
+    };
+  }
+
+  it('ends the recording when Stop is pressed before the recorder has started', async () => {
+    const recorder = slowRecorder();
+    const onCancel = jest.fn();
+    await renderWithChat(
+      <VoiceRecorder recorder={recorder.adapter} onSendVoice={jest.fn()} onCancel={onCancel} />,
+      createMediaFakeEngine(),
+      'en',
+    );
+
+    fireEvent.press(await screen.findByTestId('voice-recorder-stop'));
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+
+    await recorder.ready();
+    expect(recorder.handle.cancel).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes once when the recorder cannot start after an early Stop', async () => {
+    const recorder = slowRecorder();
+    const onCancel = jest.fn();
+    await renderWithChat(
+      <VoiceRecorder recorder={recorder.adapter} onSendVoice={jest.fn()} onCancel={onCancel} />,
+      createMediaFakeEngine(),
+      'en',
+    );
+
+    fireEvent.press(await screen.findByTestId('voice-recorder-stop'));
+    await recorder.refuse();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes when the recorder cannot start', async () => {
+    const recorder = slowRecorder();
+    const onCancel = jest.fn();
+    await renderWithChat(
+      <VoiceRecorder recorder={recorder.adapter} onSendVoice={jest.fn()} onCancel={onCancel} />,
+      createMediaFakeEngine(),
+      'en',
+    );
+
+    await recorder.refuse();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a recorder that starts after the screen is left', async () => {
+    const recorder = slowRecorder();
+    const { unmount } = await renderWithChat(
+      <VoiceRecorder recorder={recorder.adapter} onSendVoice={jest.fn()} onCancel={jest.fn()} />,
+      createMediaFakeEngine(),
+      'en',
+    );
+
+    await act(async () => unmount());
+    await recorder.ready();
+    expect(recorder.handle.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps one recording while the screen around it draws again', async () => {
+    const recorder = slowRecorder();
+    const onSend = jest.fn();
+    let redraw: () => void = () => undefined;
+    // Passes a new onCancel on every draw, as ChatScreen does.
+    function Host() {
+      const [, setCount] = useState(0);
+      redraw = () => setCount((count) => count + 1);
+      return <VoiceRecorder recorder={recorder.adapter} onSendVoice={onSend} onCancel={() => undefined} />;
+    }
+    await renderWithChat(<Host />, createMediaFakeEngine(), 'en');
+    await recorder.ready();
+
+    await act(async () => redraw());
+    expect(recorder.start).toHaveBeenCalledTimes(1);
+    expect(recorder.handle.cancel).not.toHaveBeenCalled();
+
+    fireEvent.press(screen.getByTestId('voice-recorder-stop'));
+    await waitFor(() => expect(screen.getByTestId('voice-recorder-send')).toBeEnabled());
+    await act(async () => redraw());
+    expect(recorder.start).toHaveBeenCalledTimes(1);
+
+    fireEvent.press(screen.getByTestId('voice-recorder-send'));
+    expect(onSend).toHaveBeenCalledWith(recorder.file);
+  });
+
+  it('keeps the recording when Stop is pressed twice', async () => {
+    const recorder = slowRecorder();
+    const onCancel = jest.fn();
+    await renderWithChat(
+      <VoiceRecorder recorder={recorder.adapter} onSendVoice={jest.fn()} onCancel={onCancel} />,
+      createMediaFakeEngine(),
+      'en',
+    );
+    await recorder.ready();
+
+    const stop = screen.getByTestId('voice-recorder-stop');
+    void fireEvent.press(stop);
+    void fireEvent.press(stop);
+    await waitFor(() => expect(screen.getByTestId('voice-recorder-send')).toBeEnabled());
+    expect(recorder.handle.stop).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
   });
 });
 

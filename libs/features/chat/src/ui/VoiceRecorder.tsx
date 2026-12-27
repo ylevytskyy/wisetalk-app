@@ -32,6 +32,13 @@ export function VoiceRecorder({ recorder, onSendVoice, onCancel }: VoiceRecorder
   const [waveform, setWaveform] = useState<number[]>([]);
   const [recordedFile, setRecordedFile] = useState<PickedMediaFile | null>(null);
   const handleRef = useRef<VoiceRecorderHandle | null>(null);
+  // Set by Stop and Cancel: a recorder that starts after that must not keep the microphone.
+  const endedRef = useRef(false);
+  // The parent passes a new onCancel on every draw; that must not restart the recording.
+  const onCancelRef = useRef(onCancel);
+  useEffect(() => {
+    onCancelRef.current = onCancel;
+  }, [onCancel]);
 
   useEffect(() => {
     const adapter = recorder ?? createVoiceRecorder();
@@ -48,14 +55,14 @@ export function VoiceRecorder({ recorder, onSendVoice, onCancel }: VoiceRecorder
         }
       })
       .then((handle) => {
-        if (cancelled) {
+        if (cancelled || endedRef.current) {
           void handle.cancel();
           return;
         }
         handleRef.current = handle;
       })
       .catch(() => {
-        if (!cancelled) onCancel();
+        if (!cancelled && !endedRef.current) onCancelRef.current();
       });
 
     return () => {
@@ -67,13 +74,19 @@ export function VoiceRecorder({ recorder, onSendVoice, onCancel }: VoiceRecorder
         void active.cancel();
       }
     };
-  }, [recorder, onCancel]);
+  }, [recorder]);
 
   const handleStop = async () => {
+    if (endedRef.current) return;
+    endedRef.current = true;
     const active = handleRef.current;
     handleRef.current = null;
+    if (active === null) {
+      // Nothing has been recorded yet, so there is nothing to send.
+      onCancel();
+      return;
+    }
     setRecording(false);
-    if (active === null) return;
     const file = await active.stop();
     if (file !== null) {
       setRecordedFile(file);
@@ -83,6 +96,7 @@ export function VoiceRecorder({ recorder, onSendVoice, onCancel }: VoiceRecorder
   };
 
   const handleCancel = async () => {
+    endedRef.current = true;
     const active = handleRef.current;
     handleRef.current = null;
     if (active !== null) {
