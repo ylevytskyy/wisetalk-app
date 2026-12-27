@@ -63,8 +63,8 @@ Pressing Stop always ends a voice recording, also when the recorder has not star
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
-| E1 | `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` | EXEC | RED | `evidence/red.log` | old code: the early Stop does not close the bar; a redraw starts the recorder a second time |
-| E2 | `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` | EXEC | VERIFIED | `evidence/d1.log` | 12 tests passed |
+| E1 | `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` | EXEC | RED | `evidence/red.log` | old recorder with the new tests: the early Stop does not close the bar; a redraw starts the recorder a second time |
+| E2 | `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` | EXEC | VERIFIED | `evidence/d1.log` | 13 tests passed; without the guard against a second Stop, or without the cancel on leaving, one test fails |
 | E3 | `pnpm nx run-many -t test lint typecheck -p features-chat --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | tests and lint; the project has no typecheck target, so types are E4 |
 | E4 | `cd libs/features/chat && pnpm exec tsc --noEmit -p tsconfig.lib.json` | EXEC | VERIFIED | `evidence/types.log` | no type errors in the library code; the changed test file has none either |
 | E5 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, permissions PASS, dependencies and network SKIP (nothing changed there); by hand: environments and secrets PASS, access and data isolation SKIP (none touched) |

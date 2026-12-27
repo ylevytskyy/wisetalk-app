@@ -305,6 +305,20 @@ describe('VoiceRecorder', () => {
     expect(recorder.handle.cancel).toHaveBeenCalledTimes(1);
   });
 
+  it('cancels a running recording when the screen is left', async () => {
+    const recorder = slowRecorder();
+    const { unmount } = await renderWithChat(
+      <VoiceRecorder recorder={recorder.adapter} onSendVoice={jest.fn()} onCancel={jest.fn()} />,
+      createMediaFakeEngine(),
+      'en',
+    );
+    await recorder.ready();
+    expect(recorder.handle.cancel).not.toHaveBeenCalled();
+
+    await act(async () => unmount());
+    expect(recorder.handle.cancel).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps one recording while the screen around it draws again', async () => {
     const recorder = slowRecorder();
     const onSend = jest.fn();
@@ -342,8 +356,11 @@ describe('VoiceRecorder', () => {
     await recorder.ready();
 
     const stop = screen.getByTestId('voice-recorder-stop');
-    void fireEvent.press(stop);
-    void fireEvent.press(stop);
+    // Both presses land before the bar draws again.
+    await act(async () => {
+      void fireEvent.press(stop);
+      void fireEvent.press(stop);
+    });
     await waitFor(() => expect(screen.getByTestId('voice-recorder-send')).toBeEnabled());
     expect(recorder.handle.stop).toHaveBeenCalledTimes(1);
     expect(onCancel).not.toHaveBeenCalled();
