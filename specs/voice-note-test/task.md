@@ -1,6 +1,6 @@
 # Task: voice-note-test
 
-Status: open
+Status: done
 Template: full
 Lane: bug
 Modules: none
@@ -11,6 +11,8 @@ Base: origin/main at 6775ce4
 ## Goal
 The test that records and sends a voice note passes every time, also on a slow machine.
 > "Злито, виправ"
+
+- Goal: "Злито, виправ" (fix the unstable voice note test); in: `libs/features/chat/src/ui/media-ui.test.tsx`; out: the voice recorder itself and the act(...) warnings of other tests; changes: the test presses Send at once → it waits until Send is enabled, and the recorder in the test takes a moment to stop, as a real one does; keeps: what the test asserts, all other tests; design: none
 
 (The answer to: fix the unstable voice note test in its own small pull request?)
 
@@ -30,11 +32,9 @@ The test that records and sends a voice note passes every time, also on a slow m
 | I1 | The test asserts that the recorded file is sent and the recording is not cancelled (state) | `libs/features/chat/src/ui/media-ui.test.tsx` | same test | preserved | D1 |
 
 ## Done criteria
-| # | Check (what is observed) | Command or observation | Bar | Evidence |
-|---|---|---|---|---|
-| D1 | The voice note is sent although stopping takes a moment | `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` | exit 0 | E2 |
-| D2 | The other chat tests and lint pass | `pnpm nx run-many -t test lint -p features-chat --skip-nx-cache` | exit 0 | E3 |
-| D3 | All CI jobs on the pull request pass | `gh pr checks fix/voice-note-test -R ylevytskyy/wisetalk-app` | exit 0 | O1 |
+- D1: the voice note is sent although stopping takes a moment · check: `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` · bar: exit 0 · evidence: E2
+- D2: the other chat tests and lint pass · check: `pnpm nx run-many -t test lint -p features-chat --skip-nx-cache` · bar: exit 0 · evidence: E3
+- D3: all CI jobs on the pull request pass · check: `gh pr checks fix/voice-note-test -R ylevytskyy/wisetalk-app` · bar: exit 0 · evidence: E5
 
 ## Checklists
 ### Before the first edit
@@ -50,10 +50,10 @@ The test that records and sends a voice note passes every time, also on a slow m
 ### Verify
 - [x] Security report lines recorded
 - [x] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row
+- [x] Refute pass walked this file row by row
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
@@ -61,16 +61,17 @@ The test that records and sends a voice note passes every time, also on a slow m
 | E1 | `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` | EXEC | RED | `evidence/red.log` | old test with a recorder that takes 20 ms to stop: Send is pressed while disabled, 0 calls, as in CI |
 | E2 | `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` | EXEC | VERIFIED | `evidence/d1.log` | the fixed test; 10 more runs passed as well |
 | E3 | `pnpm nx run-many -t test lint -p features-chat --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | the fixed test |
-| E4 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, permissions PASS, dependencies and network SKIP (nothing changed there); by hand: only a test changed |
+| E4 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, permissions PASS, dependencies and network SKIP (nothing changed there); by hand: environments and secrets PASS, access and data isolation SKIP, as only a test changed |
+| E5 | `gh pr checks fix/voice-note-test -R ylevytskyy/wisetalk-app` | EXEC | VERIFIED | `evidence/d3.log` | all 8 jobs passed on `4400bd4`; only this file changed after it |
 
 ## Criteria changes
 None.
 
 ## Refute pass
-Refute pass: pending
+Refute pass: by independent · report: `evidence/refute.json` · approved; 8 deliberate breakages of the recorder all failed the fixed test
 
 ## Handoff note
 Not from a ticket.
 
 ## Open items and blockers
-- [ ] O1 CI on the pull request — needs: a finished run, from GitHub
+None.
