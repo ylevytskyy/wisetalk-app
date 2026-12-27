@@ -296,14 +296,19 @@ export class GroupsService {
     }
   }
 
-  private async findIdempotentCommit(envelopeId: string, conversationId: string): Promise<number | undefined> {
-    const { rows } = await this.pool.query<{ conversation_id: string; result_epoch: string }>(
-      `SELECT conversation_id, result_epoch FROM groups.commit_idempotency WHERE envelope_id = $1`,
-      [envelopeId],
+  /**
+   * Finds the epoch of a change this service already recorded for exactly this request. Another request may carry
+   * the same envelope id: every member sees it. Rows from before the digest was kept have an empty one.
+   */
+  private async findRecorded(envelopeId: string, conversationId: string, requestDigest: Buffer): Promise<number | undefined> {
+    const { rows } = await this.pool.query<{ result_epoch: string }>(
+      `SELECT result_epoch FROM groups.commit_idempotency
+       WHERE envelope_id = $1 AND conversation_id = $2 AND request_digest IN ($3, ''::bytea)
+       ORDER BY length(request_digest) DESC
+       LIMIT 1`,
+      [envelopeId, conversationId, requestDigest],
     );
-    if (rows.length === 0) return undefined;
-    if (rows[0]!.conversation_id !== conversationId) throw new GroupsError('INVALID_REQUEST');
-    return Number(rows[0]!.result_epoch);
+    return rows.length === 0 ? undefined : Number(rows[0]!.result_epoch);
   }
 
   /**
@@ -321,22 +326,23 @@ export class GroupsService {
   }
 
   /**
-   * Locks the group and marks the commit as recorded. Returns false when it already was: the caller must then
+   * Locks the group and marks this request as recorded. Returns false when it already was: the caller must then
    * change nothing. The lock comes first, or two changes of one group could deadlock on its row.
    */
   private async markRecorded(
     client: PoolClient,
     envelopeId: string,
+    requestDigest: Buffer,
     conversationId: string,
     epoch: number,
     now: Date,
   ): Promise<boolean> {
     await client.query(`SELECT conversation_id FROM groups.groups WHERE conversation_id = $1 FOR UPDATE`, [conversationId]);
     const res = await client.query(
-      `INSERT INTO groups.commit_idempotency (envelope_id, conversation_id, result_epoch, created_at)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (envelope_id) DO NOTHING`,
-      [envelopeId, conversationId, epoch, now],
+      `INSERT INTO groups.commit_idempotency (envelope_id, request_digest, conversation_id, result_epoch, created_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (envelope_id, request_digest) DO NOTHING`,
+      [envelopeId, requestDigest, conversationId, epoch, now],
     );
     return res.rowCount === 1;
   }
@@ -543,12 +549,12 @@ export class GroupsService {
     validateDeviceInputs(input.addMembers);
     const welcomes = validateWelcomes(input.welcomes);
 
-    const existingEpoch = await this.findIdempotentCommit(input.envelopeId, input.conversationId);
+    const requestDigest = digestRequest('addMembers', input);
+    const existingEpoch = await this.findRecorded(input.envelopeId, input.conversationId, requestDigest);
     if (existingEpoch !== undefined) {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    const requestDigest = digestRequest('addMembers', input);
     const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
     if (accepted === undefined) {
       const { role } = await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
@@ -586,7 +592,7 @@ export class GroupsService {
     const now = new Date(this.now());
     const addedAccountIds = [...new Set(input.addMembers.map((m) => m.accountId))].filter((id) => isStillMember(accepted, id));
     await this.withTx(async (client) => {
-      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
+      if (!(await this.markRecorded(client, input.envelopeId, requestDigest, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
@@ -622,12 +628,12 @@ export class GroupsService {
     if (input.removeDeviceIds.length === 0) throw new GroupsError('INVALID_REQUEST');
     for (const d of input.removeDeviceIds) assertNonEmptyId(d);
 
-    const existingEpoch = await this.findIdempotentCommit(input.envelopeId, input.conversationId);
+    const requestDigest = digestRequest('removeMember', input);
+    const existingEpoch = await this.findRecorded(input.envelopeId, input.conversationId, requestDigest);
     if (existingEpoch !== undefined) {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    const requestDigest = digestRequest('removeMember', input);
     const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
     if (accepted === undefined) {
       const { role } = await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
@@ -668,7 +674,7 @@ export class GroupsService {
     const now = new Date(this.now());
     const returned = hasReturned(accepted, input.targetAccountId);
     await this.withTx(async (client) => {
-      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
+      if (!(await this.markRecorded(client, input.envelopeId, requestDigest, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
@@ -695,12 +701,12 @@ export class GroupsService {
     assertSafeNonNegativeInt(input.expectedEpoch);
     for (const d of input.removeDeviceIds) assertNonEmptyId(d);
 
-    const existingEpoch = await this.findIdempotentCommit(input.envelopeId, input.conversationId);
+    const requestDigest = digestRequest('leaveGroup', input);
+    const existingEpoch = await this.findRecorded(input.envelopeId, input.conversationId, requestDigest);
     if (existingEpoch !== undefined) {
       return { conversationId: input.conversationId, epoch: existingEpoch, promotedAdminAccountId: '', groupClosed: false };
     }
 
-    const requestDigest = digestRequest('leaveGroup', input);
     // The last member may leave without a commit; then svc-messaging was not asked.
     const accepted =
       input.commitPayload.length > 0
@@ -759,7 +765,7 @@ export class GroupsService {
     const returned = hasReturned(accepted, input.actorAccountId);
 
     await this.withTx(async (client) => {
-      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, resultEpoch, now))) return;
+      if (!(await this.markRecorded(client, input.envelopeId, requestDigest, input.conversationId, resultEpoch, now))) return;
       if (returned) return;
       await client.query(
         `UPDATE groups.members SET removed_at = $3 WHERE conversation_id = $1 AND account_id = $2`,
@@ -894,12 +900,12 @@ export class GroupsService {
     const commitPayload = assertPayload(input.commitPayload, MAX_COMMIT_WELCOME_BYTES);
     const groupInfo = assertPayload(input.groupInfo, MAX_GROUP_INFO_BYTES);
 
-    const existingEpoch = await this.findIdempotentCommit(input.envelopeId, input.conversationId);
+    const requestDigest = digestRequest('submitGroupCommit', input);
+    const existingEpoch = await this.findRecorded(input.envelopeId, input.conversationId, requestDigest);
     if (existingEpoch !== undefined) {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    const requestDigest = digestRequest('submitGroupCommit', input);
     const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
     if (accepted === undefined) {
       await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
@@ -922,7 +928,7 @@ export class GroupsService {
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
-      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
+      if (!(await this.markRecorded(client, input.envelopeId, requestDigest, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
@@ -958,12 +964,12 @@ export class GroupsService {
     const welcomePayload = assertPayload(input.welcome.payload, MAX_COMMIT_WELCOME_BYTES);
     const groupInfo = assertPayload(input.groupInfo, MAX_GROUP_INFO_BYTES);
 
-    const existingEpoch = await this.findIdempotentCommit(input.envelopeId, input.conversationId);
+    const requestDigest = digestRequest('addOwnDevice', input);
+    const existingEpoch = await this.findRecorded(input.envelopeId, input.conversationId, requestDigest);
     if (existingEpoch !== undefined) {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    const requestDigest = digestRequest('addOwnDevice', input);
     const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
     if (accepted === undefined) {
       await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
@@ -999,7 +1005,7 @@ export class GroupsService {
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
-      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
+      if (!(await this.markRecorded(client, input.envelopeId, requestDigest, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
@@ -1031,12 +1037,12 @@ export class GroupsService {
     const commitPayload = assertPayload(input.commitPayload, MAX_COMMIT_WELCOME_BYTES);
     const groupInfo = assertPayload(input.groupInfo, MAX_GROUP_INFO_BYTES);
 
-    const existingEpoch = await this.findIdempotentCommit(input.envelopeId, input.conversationId);
+    const requestDigest = digestRequest('removeOwnDevice', input);
+    const existingEpoch = await this.findRecorded(input.envelopeId, input.conversationId, requestDigest);
     if (existingEpoch !== undefined) {
       return { conversationId: input.conversationId, epoch: existingEpoch, deliveredCount: 0 };
     }
 
-    const requestDigest = digestRequest('removeOwnDevice', input);
     const accepted = await this.findUnrecorded(input.conversationId, input.actorDeviceId, input.envelopeId, requestDigest);
     if (accepted === undefined) {
       await this.loadGroupAndActorRole(this.pool, input.conversationId, input.actorAccountId);
@@ -1066,7 +1072,7 @@ export class GroupsService {
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
-      if (!(await this.markRecorded(client, input.envelopeId, input.conversationId, committed.epoch, now))) return;
+      if (!(await this.markRecorded(client, input.envelopeId, requestDigest, input.conversationId, committed.epoch, now))) return;
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [input.conversationId, committed.epoch, groupInfo],
@@ -1228,7 +1234,8 @@ export class GroupsService {
 
     const { invite, group } = await this.loadInviteWithGroup(input.token);
 
-    const existingEpoch = await this.findIdempotentCommit(input.envelopeId, group.conversation_id);
+    const requestDigest = digestRequest('joinByInviteLink', input);
+    const existingEpoch = await this.findRecorded(input.envelopeId, group.conversation_id, requestDigest);
     if (existingEpoch !== undefined) {
       return this.getGroup(group.conversation_id, input.joinerAccountId);
     }
@@ -1236,7 +1243,6 @@ export class GroupsService {
     const nowMs = this.now();
     assertInviteActive(invite, group.closed_at !== null, nowMs);
 
-    const requestDigest = digestRequest('joinByInviteLink', input);
     const accepted = await this.findUnrecorded(group.conversation_id, input.joinerDeviceId, input.envelopeId, requestDigest);
     if (accepted === undefined) {
       const activeRes = await this.pool.query<{ account_id: string }>(
@@ -1276,7 +1282,7 @@ export class GroupsService {
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
-      if (!(await this.markRecorded(client, input.envelopeId, group.conversation_id, committed.epoch, now))) return;
+      if (!(await this.markRecorded(client, input.envelopeId, requestDigest, group.conversation_id, committed.epoch, now))) return;
       const inviteUpdate = await client.query(
         `UPDATE groups.invites
          SET use_count = use_count + 1

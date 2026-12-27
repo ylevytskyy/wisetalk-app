@@ -1258,6 +1258,52 @@ describe('GroupsService (Testcontainers Postgres)', () => {
     });
 
     it.each([
+      ['in the same group', false],
+      ['in another group', true],
+    ])('records a change although someone used its id %s first', async (_name, elsewhere) => {
+      // Every member receives the id with the commit, so Bob can use it before the change is recorded.
+      const bobsGroup = randomUUID();
+      await service.createGroup({
+        conversationId: bobsGroup,
+        creatorAccountId: bob,
+        creatorDeviceId: bobDev,
+        initialEpoch: 1,
+        members: [],
+        welcomes: [],
+        encryptedMetadata: Buffer.from('meta'),
+        groupInfo: Buffer.from('gi1'),
+      });
+      await halfRecord(() => service.addMembers(addCarol()));
+      await service.submitGroupCommit({
+        ...base('add', elsewhere ? 1 : 2),
+        conversationId: elsewhere ? bobsGroup : convId,
+        actorAccountId: bob,
+        actorDeviceId: bobDev,
+        commitPayload: Buffer.from('bob'),
+        groupInfo: Buffer.from('gi bob'),
+      });
+
+      expect(await service.addMembers(addCarol())).toMatchObject({ epoch: 2 });
+      expect(await accounts()).toEqual([alice, bob, carol]);
+    });
+
+    it('does not answer a different request with the result of a recorded one', async () => {
+      await service.submitGroupCommit(base('shared'));
+
+      await expect(
+        service.addMembers({ ...base('shared'), welcomes: [], addMembers: [{ accountId: carol, deviceId: carolDev }] }),
+      ).rejects.toMatchObject({ code: 'EPOCH_CONFLICT' });
+    });
+
+    it('still answers a repeat of a change recorded before digests were kept', async () => {
+      await service.addMembers(addCarol());
+      await pool.query(`UPDATE groups.commit_idempotency SET request_digest = ''`);
+
+      expect(await service.addMembers(addCarol())).toMatchObject({ epoch: 2 });
+      expect(messaging.commits).toHaveLength(1);
+    });
+
+    it.each([
       ['another payload', { commitPayload: Buffer.from('other') }],
       ['another member', { addMembers: [{ accountId: 'acc-mallory', deviceId: 'dev-mallory' }] }],
       ['another group info', { groupInfo: Buffer.from('other') }],
@@ -1287,6 +1333,34 @@ describe('GroupsService (Testcontainers Postgres)', () => {
       expect(await service.removeMember(removeBob())).toMatchObject({ epoch: 2 });
       expect(await accounts()).toEqual([alice, bob]);
       expect(await service.getGroup(convId, alice)).toMatchObject({ epoch: 3, groupInfo: Buffer.from('gi again') });
+      expect(evicted).toEqual([]);
+    });
+
+    it('does not take out a member who left and was added again before the repeat came', async () => {
+      await halfRecord(() => service.leaveGroup(bobLeaves()));
+      await service.addMembers({ ...base('again', 2), welcomes: [], addMembers: [{ accountId: bob, deviceId: bobDev }] });
+
+      expect(await service.leaveGroup(bobLeaves())).toMatchObject({ epoch: 2, groupClosed: false });
+      expect(await accounts()).toEqual([alice, bob]);
+      expect(evicted).toEqual([]);
+    });
+
+    it('does not let in a joiner who was removed before the repeat came', async () => {
+      const { token } = await service.createInviteLink({ conversationId: convId, actorAccountId: alice, expiresAtMs: 0, maxUses: 0 });
+      const join = () => ({
+        token,
+        joinerAccountId: carol,
+        joinerDeviceId: carolDev,
+        expectedEpoch: 1,
+        envelopeId: 'join',
+        commitPayload: Buffer.from('ext'),
+        groupInfo: Buffer.from('gi join'),
+      });
+      await halfRecord(() => service.joinByInviteLink(join()));
+      await messaging.submitGroupCommit({ ...base('later', 2), senderDeviceId: aliceDev, addMembers: [], removeDeviceIds: [carolDev] });
+
+      await expect(service.joinByInviteLink(join())).rejects.toMatchObject({ code: 'NOT_A_MEMBER' });
+      expect(await accounts()).toEqual([alice, bob]);
     });
 
     it('records a change once when repeats arrive together', async () => {
@@ -1302,6 +1376,17 @@ describe('GroupsService (Testcontainers Postgres)', () => {
       });
       await halfRecord(() => service.joinByInviteLink(join()));
 
+      // All three must find the change unrecorded before any of them records it.
+      let waiting = 0;
+      let release = () => {};
+      const allFound = new Promise<void>((resolve) => (release = resolve));
+      const find = messaging.findAcceptedCommit.bind(messaging);
+      messaging.findAcceptedCommit = async (input) => {
+        const found = await find(input);
+        if (++waiting === 3) release();
+        await allFound;
+        return found;
+      };
       const results = await Promise.all([join(), join(), join()].map((j) => service.joinByInviteLink(j)));
       expect(results.map((r) => r.epoch)).toEqual([2, 2, 2]);
       expect((await service.getGroup(convId, alice)).activeInvites).toMatchObject([{ useCount: 1 }]);

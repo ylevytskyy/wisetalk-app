@@ -19,7 +19,7 @@ same request was refused, so the two services disagreed for good and the device 
 
 ## Scope
 - In: `apps/svc-messaging` (remembers accepted changes, one new table and one new internal call),
-  `apps/svc-groups` (completes a repeated change), `messaging.proto`.
+  `apps/svc-groups` (completes a repeated change; one new column), `messaging.proto`.
 - Out: the app; direct chats; creating a group; an invite link that runs out while someone joins.
 
 ## Requirements
@@ -71,7 +71,7 @@ same request was refused, so the two services disagreed for good and the device 
 |---|---|---|---|---|---|
 | E1 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | A | fail, as expected: 11 of the new tests, refused with EPOCH_CONFLICT, NOT_A_MEMBER, INVALID_REQUEST or ADMIN_REQUIRED | `evidence/red-groups.log` | before the fix |
 | E2 | `cd apps/svc-messaging && ../../node_modules/.bin/vitest run src/messaging.service.spec.ts src/messaging.grpc.spec.ts` | A | fail, as expected: 6 of the new tests | `evidence/red-messaging.log` | before the fix |
-| E3 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | A | pass, 32 tests | `evidence/d1.log` | current |
+| E3 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | A | pass, 38 tests | `evidence/d1.log` | current |
 | E4 | `cd apps/svc-messaging && ../../node_modules/.bin/vitest run src/messaging.service.spec.ts src/messaging.grpc.spec.ts` | A | pass, 20 tests | `evidence/d2.log` | current |
 | E5 | `pnpm nx run-many -t test lint typecheck build -p svc-groups svc-messaging svc-calls edge contracts-proto --skip-nx-cache` | A | pass | `evidence/d3.log` | current |
 
@@ -92,6 +92,8 @@ Not from a ticket.
 ## Known limits
 - Only the device that made the change can complete it, by repeating the request.
 - A change accepted before this version, or more than 30 days ago, cannot be completed this way.
+- An id already used in another group is no longer refused by itself: the request goes through all checks as a new one.
+- `svc-messaging` must be deployed before `svc-groups`, and the old `svc-groups` stopped before its new migration runs.
 - The two services are tested apart, each against a stand-in for the other; the gRPC contract is tested on both sides.
 
 ## Open items and blockers

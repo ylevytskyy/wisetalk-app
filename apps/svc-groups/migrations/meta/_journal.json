@@ -15,6 +15,13 @@
       "when": 1795885454470,
       "tag": "0001_groups",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798369252939,
+      "tag": "0002_commit_request_digest",
+      "breakpoints": true
     }
   ]
 }
