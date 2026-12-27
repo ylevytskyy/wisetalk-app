@@ -87,6 +87,15 @@ function mapMessagingError(err: unknown): never {
   throw err;
 }
 
+/**
+ * Whether svc-messaging surely did not apply the request. A full mailbox rolls the whole commit back, but has no code
+ * of its own here; after any other unmapped error the outcome is unknown.
+ */
+export function isDefiniteRefusal(err: unknown): boolean {
+  const { code, details } = err as { code?: unknown; details?: unknown };
+  return err instanceof GroupsError || (code === grpc.status.RESOURCE_EXHAUSTED && details === 'MAILBOX_FULL');
+}
+
 /** Internal authenticated gRPC client to `svc-messaging` (one-way dependency, ADR 0013). */
 @Injectable()
 export class GroupsMessagingClient implements GroupsMessagingGateway, OnApplicationShutdown {

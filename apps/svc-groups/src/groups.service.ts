@@ -6,6 +6,7 @@ import {
   GroupsError,
   MAX_COMMIT_WELCOME_BYTES,
   MAX_GROUP_ACCOUNTS,
+  INVITE_RESERVATION_TTL_MS,
   MAX_GROUP_DEVICES,
   MAX_GROUP_INFO_BYTES,
   MAX_METADATA_BYTES,
@@ -13,11 +14,12 @@ import {
 } from './groups.errors';
 import type { GroupsCallsGateway } from './calls.client';
 import type { GroupsIdentityGateway, IdentityDeviceInfo } from './identity.client';
-import type {
-  AcceptedGroupCommit,
-  GroupsMessagingGateway,
-  MessagingDeviceInput,
-  MessagingTargetedEnvelopeInput,
+import {
+  isDefiniteRefusal,
+  type AcceptedGroupCommit,
+  type GroupsMessagingGateway,
+  type MessagingDeviceInput,
+  type MessagingTargetedEnvelopeInput,
 } from './messaging.client';
 
 export interface GroupsServiceDeps {
@@ -300,8 +302,13 @@ export class GroupsService {
    * Finds the epoch of a change this service already recorded for exactly this request. Another request may carry
    * the same envelope id: every member sees it. Rows from before the digest was kept have an empty one.
    */
-  private async findRecorded(envelopeId: string, conversationId: string, requestDigest: Buffer): Promise<number | undefined> {
-    const { rows } = await this.pool.query<{ result_epoch: string }>(
+  private async findRecorded(
+    envelopeId: string,
+    conversationId: string,
+    requestDigest: Buffer,
+    db: Pool | PoolClient = this.pool,
+  ): Promise<number | undefined> {
+    const { rows } = await db.query<{ result_epoch: string }>(
       `SELECT result_epoch FROM groups.commit_idempotency
        WHERE envelope_id = $1 AND conversation_id = $2 AND request_digest IN ($3, ''::bytea)
        ORDER BY length(request_digest) DESC
@@ -1223,6 +1230,65 @@ export class GroupsService {
     };
   }
 
+  /**
+   * Takes one use of an invite link before svc-messaging is asked: this is the moment that decides whether the link
+   * still lets the joiner in. A repeat of the same request keeps the use it already took.
+   * Returns false when the same request was recorded meanwhile, so nothing is left to do.
+   */
+  private async reserveInviteUse(inviteId: string, envelopeId: string, requestDigest: Buffer): Promise<boolean> {
+    return this.withTx(async (client) => {
+      const invite = await this.lockInvite(client, inviteId);
+      if ((await this.findRecorded(envelopeId, invite.conversation_id, requestDigest, client)) !== undefined) return false;
+      const now = new Date(this.now());
+      const abandoned = await client.query(
+        `DELETE FROM groups.invite_reservations WHERE invite_id = $1 AND created_at < $2`,
+        [inviteId, new Date(now.getTime() - INVITE_RESERVATION_TTL_MS)],
+      );
+      const kept = await client.query(
+        `UPDATE groups.invite_reservations SET created_at = $3 WHERE invite_id = $1 AND request_digest = $2`,
+        [inviteId, requestDigest, now],
+      );
+      const usedByOthers = invite.use_count - (abandoned.rowCount ?? 0) - (kept.rowCount ?? 0);
+      assertInviteActive({ ...invite, use_count: usedByOthers }, false, now.getTime());
+      if (kept.rowCount === 0) {
+        await client.query(
+          `INSERT INTO groups.invite_reservations (invite_id, request_digest, created_at) VALUES ($1, $2, $3)`,
+          [inviteId, requestDigest, now],
+        );
+      }
+      await client.query(`UPDATE groups.invites SET use_count = $2 WHERE id = $1`, [inviteId, usedByOthers + 1]);
+      return true;
+    });
+  }
+
+  /**
+   * Ends the reservation of a join: the use stays counted when the join happened and is given back when it did not.
+   * A join that happened counts even without a reservation, whatever became of the link since.
+   */
+  private async settleInviteUse(client: PoolClient, inviteId: string, requestDigest: Buffer, joined: boolean): Promise<void> {
+    await this.lockInvite(client, inviteId);
+    const reserved = await client.query(
+      `DELETE FROM groups.invite_reservations WHERE invite_id = $1 AND request_digest = $2`,
+      [inviteId, requestDigest],
+    );
+    const change = (joined ? 1 : 0) - (reserved.rowCount ?? 0);
+    if (change !== 0) {
+      await client.query(`UPDATE groups.invites SET use_count = use_count + $2 WHERE id = $1`, [inviteId, change]);
+    }
+  }
+
+  private async lockInvite(client: PoolClient, inviteId: string): Promise<InviteRow> {
+    const { rows } = await client.query<InviteRow>(
+      `SELECT id, conversation_id, created_by_account_id, expires_at, max_uses, use_count, revoked_at, created_at
+       FROM groups.invites
+       WHERE id = $1
+       FOR UPDATE`,
+      [inviteId],
+    );
+    if (rows.length === 0) throw new GroupsError('INVITE_NOT_FOUND');
+    return rows[0]!;
+  }
+
   async joinByInviteLink(input: JoinByInviteLinkInput): Promise<GroupDetailsResult> {
     assertNonEmptyId(input.token);
     assertNonEmptyId(input.joinerAccountId);
@@ -1240,11 +1306,12 @@ export class GroupsService {
       return this.getGroup(group.conversation_id, input.joinerAccountId);
     }
 
-    const nowMs = this.now();
-    assertInviteActive(invite, group.closed_at !== null, nowMs);
+    if (group.closed_at !== null) throw new GroupsError('GROUP_CLOSED');
 
     const accepted = await this.findUnrecorded(group.conversation_id, input.joinerDeviceId, input.envelopeId, requestDigest);
     if (accepted === undefined) {
+      // The limit of uses is left to the reservation, which knows whether this request already holds one.
+      assertInviteActive({ ...invite, max_uses: null }, false, this.now());
       const activeRes = await this.pool.query<{ account_id: string }>(
         `SELECT account_id FROM groups.members WHERE conversation_id = $1 AND removed_at IS NULL`,
         [group.conversation_id],
@@ -1263,46 +1330,38 @@ export class GroupsService {
       if (projectedDevices.size > MAX_GROUP_DEVICES) {
         throw new GroupsError('GROUP_SIZE_LIMIT');
       }
+      if (!(await this.reserveInviteUse(invite.id, input.envelopeId, requestDigest))) {
+        return this.getGroup(group.conversation_id, input.joinerAccountId);
+      }
     }
 
     const committed =
       accepted !== undefined
         ? { conversationId: group.conversation_id, epoch: accepted.epoch, deliveredCount: 0 }
-        : await this.messaging.submitGroupCommit({
-          conversationId: group.conversation_id,
-          senderDeviceId: input.joinerDeviceId,
-          expectedEpoch: input.expectedEpoch,
-          envelopeId: input.envelopeId,
-          commitPayload,
-          welcomes: [],
-          addMembers: [{ accountId: input.joinerAccountId, deviceId: input.joinerDeviceId }],
-          removeDeviceIds: [],
-          requestDigest,
-        });
+        : await this.messaging
+          .submitGroupCommit({
+            conversationId: group.conversation_id,
+            senderDeviceId: input.joinerDeviceId,
+            expectedEpoch: input.expectedEpoch,
+            envelopeId: input.envelopeId,
+            commitPayload,
+            welcomes: [],
+            addMembers: [{ accountId: input.joinerAccountId, deviceId: input.joinerDeviceId }],
+            removeDeviceIds: [],
+            requestDigest,
+          })
+          .catch(async (err: unknown) => {
+            // When the outcome is unknown a repeat may still find the join accepted, so its use stays reserved.
+            if (isDefiniteRefusal(err)) {
+              await this.withTx((client) => this.settleInviteUse(client, invite.id, requestDigest, false)).catch(() => undefined);
+            }
+            throw err;
+          });
 
     const now = new Date(this.now());
     await this.withTx(async (client) => {
       if (!(await this.markRecorded(client, input.envelopeId, requestDigest, group.conversation_id, committed.epoch, now))) return;
-      const inviteUpdate = await client.query(
-        `UPDATE groups.invites
-         SET use_count = use_count + 1
-         WHERE id = $1
-           AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > $2)
-           AND (max_uses IS NULL OR use_count < max_uses)`,
-        [invite.id, now],
-      );
-      if ((inviteUpdate.rowCount ?? 0) !== 1) {
-        const latestInviteRes = await client.query<InviteRow>(
-          `SELECT id, conversation_id, created_by_account_id, expires_at, max_uses, use_count, revoked_at, created_at
-           FROM groups.invites
-           WHERE id = $1`,
-          [invite.id],
-        );
-        if (latestInviteRes.rows.length === 0) throw new GroupsError('INVITE_NOT_FOUND');
-        assertInviteActive(latestInviteRes.rows[0]!, false, now.getTime());
-        throw new GroupsError('INVITE_EXHAUSTED');
-      }
+      await this.settleInviteUse(client, invite.id, requestDigest, true);
       await client.query(
         `UPDATE groups.groups SET current_epoch = $2, group_info = $3 WHERE conversation_id = $1 AND current_epoch < $2`,
         [group.conversation_id, committed.epoch, groupInfo],
