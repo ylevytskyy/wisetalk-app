@@ -121,9 +121,27 @@ describe('ApnsPushProvider', () => {
     );
     expect(sigValid).toBe(true);
 
+    // The envelope expo-callkit-telecom parses: anything else makes the phone show "Invalid Call".
     const parsedBody = JSON.parse(req.body);
-    expect(parsedBody).toEqual(samplePayload);
-    expect(req.body).not.toMatch(/callerName|phoneNumber|displayName/i);
+    expect(parsedBody).toEqual({
+      incomingCall: {
+        eventId: 'call-1',
+        serverCallId: 'call-1',
+        hasVideo: true,
+        caller: { id: 'conv-1', displayName: 'WiseTalk Call' },
+        metadata: {
+          callId: 'call-1',
+          conversationId: 'conv-1',
+          callType: 'video',
+          roomName: 'wt-call-call-1',
+          livekitUrl: 'wss://lk.example.test',
+          livekitToken: 'lk-jwt',
+          mlsEpoch: 3,
+          expiresAtMs: 1_790_000_060_000,
+        },
+      },
+    });
+    expect(req.body).not.toMatch(/callerName|phoneNumber|email|avatarUrl/i);
   });
 
   it('returns unregistered on APNs 410 Unregistered response so stale token is pruned', async () => {

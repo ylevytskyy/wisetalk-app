@@ -8,6 +8,7 @@ module.exports = {
       // Unistyles mocks plus the real light/dark token themes (libs/ui/theme).
       // Plus Reanimated and Gesture Handler setup shared with ui-primitives: its barrel (imported by features-auth) exports Sheet.
       setupFiles: ['<rootDir>/../../libs/ui/theme/src/jest.setup.ts', '<rootDir>/../../libs/ui/primitives/jest.setup.ts'],
+      setupFilesAfterEnv: ['<rootDir>/jest.telecom-native.js'],
       resolver: '<rootDir>/jest.resolver.js',
       // Source-consumed workspace libs: mirrors the tsconfig paths.
       moduleNameMapper: {

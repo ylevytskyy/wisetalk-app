@@ -282,11 +282,20 @@ export function createWebLiveKitAdapter(deps: WebLiveKitAdapterDeps = {}): LiveK
       room = r;
       bindRoom(r);
 
+      /** Hung up meanwhile: leave the room again, and never reach the microphone. */
+      const isHungUp = async () => {
+        if (room === r) return false;
+        await r.disconnect();
+        return true;
+      };
       await r.setE2EEEnabled(true);
       await kp.stageKeyAtIndex(initialIndex, params.keyHex);
       await kp.switchToKeyIndex(initialIndex);
+      if (await isHungUp()) return;
       await r.connect(params.url, params.token);
-      await r.localParticipant.setMicrophoneEnabled(true);
+      if (await isHungUp()) return;
+      if (!params.isMuted?.()) await r.localParticipant.setMicrophoneEnabled(true);
+      if (await isHungUp()) return;
       cameraEnabled = params.callType === 'video';
       if (cameraEnabled) {
         await r.localParticipant.setCameraEnabled(true, {

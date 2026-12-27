@@ -61,12 +61,15 @@ export interface NativeLiveKitModules {
   /** Installs the WebRTC globals (RTCPeerConnection, …) livekit-client needs on React Native. */
   registerGlobals: () => void;
   AudioSession?: NativeAudioSessionLike;
+  /** Lets LiveKit set up the iOS audio session itself until the returned function is called. */
+  manageAudioSession?: () => () => void;
 }
 
 export interface NativeLiveKitAdapterDeps {
   createRoom?: (keyProvider: NativeKeyProviderLike) => NativeRoomLike;
   createKeyProvider?: () => NativeKeyProviderLike;
   audioSession?: NativeAudioSessionLike;
+  manageAudioSession?: () => () => void;
   loadModules?: () => Promise<NativeLiveKitModules>;
 }
 
@@ -77,7 +80,8 @@ async function loadDefaultNativeModules(): Promise<NativeLiveKitModules> {
   const lkReactNativeModuleName = '@livekit/react-native';
   const lkClientModuleName = 'livekit-client';
   const lkRn = (await import(/* @vite-ignore */ lkReactNativeModuleName)) as {
-    registerGlobals: () => void;
+    registerGlobals: (options: { autoConfigureAudioSession: boolean }) => void;
+    setupIOSAudioManagement: () => () => void;
     RNKeyProvider: NativeLiveKitModules['RNKeyProvider'];
     RNE2EEManager: NativeLiveKitModules['RNE2EEManager'];
     AudioSession: NativeAudioSessionLike;
@@ -89,13 +93,13 @@ async function loadDefaultNativeModules(): Promise<NativeLiveKitModules> {
     Room: lkClient.Room,
     RNKeyProvider: lkRn.RNKeyProvider,
     RNE2EEManager: lkRn.RNE2EEManager,
-    // The CallKit/Telecom VoIP bridge is not wired into the app, so LiveKit keeps its default
-    // audio-session handling (autoConfigureAudioSession: true).
+    // CallKit owns the audio session of a call it shows, so LiveKit handles it only per call (below).
     registerGlobals: () => {
       if (webrtcGlobalsRegistered) return;
-      lkRn.registerGlobals();
+      lkRn.registerGlobals({ autoConfigureAudioSession: false });
       webrtcGlobalsRegistered = true;
     },
+    manageAudioSession: () => lkRn.setupIOSAudioManagement(),
     AudioSession: lkRn.AudioSession,
   };
 }
@@ -137,11 +141,31 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
   let cameraEnabled = false;
   let violationTriggered = false;
   let audioSession: NativeAudioSessionLike | undefined = deps.audioSession;
+  let manageAudioSession = deps.manageAudioSession;
+  let releaseAudioSession: (() => void) | undefined;
+  let ownsAudioSession = false;
   let activeKeyIndex = 0;
+
+  /** Moves on with every connect and disconnect, so a connect that was hung up meanwhile knows to stop. */
+  let generation = 0;
+
+  const stopOwnAudioSession = async () => {
+    if (ownsAudioSession) await audioSession?.stopAudioSession?.();
+    ownsAudioSession = false;
+    releaseAudioSession?.();
+    releaseAudioSession = undefined;
+  };
+
+  const startOwnAudioSession = async () => {
+    ownsAudioSession = true;
+    releaseAudioSession = manageAudioSession?.();
+    await audioSession?.startAudioSession?.();
+  };
 
   const triggerViolation = async () => {
     if (violationTriggered) return;
     violationTriggered = true;
+    generation += 1;
     const activeRoom = room;
     room = null;
     if (activeRoom) {
@@ -249,6 +273,7 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
     const modules = await (deps.loadModules ?? loadDefaultNativeModules)();
     modules.registerGlobals();
     audioSession = deps.audioSession ?? modules.AudioSession;
+    manageAudioSession = deps.manageAudioSession ?? modules.manageAudioSession;
     // livekit-client's own E2EEManager needs browser insertable streams and throws
     // DeviceUnsupportedError on React Native; the RN SDK's manager uses native frame cryptors.
     const kp = deps.createKeyProvider?.() ?? new modules.RNKeyProvider({ sharedKey: true, keyringSize: 256 });
@@ -265,7 +290,18 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
   return {
     async connect(params: LiveKitConnectParams) {
       violationTriggered = false;
+      generation += 1;
+      const own = generation;
       const { kp, r } = await resolveNativeDeps();
+      if (own !== generation) return;
+      /** Hung up meanwhile: undo what started after the hang-up, and never reach the microphone. */
+      const isHungUp = async () => {
+        if (own === generation) return false;
+        unbindRoom(r);
+        await r.disconnect();
+        await stopOwnAudioSession();
+        return true;
+      };
       keyProvider = kp;
       room = r;
 
@@ -277,11 +313,24 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
         await kp.setKey(params.keyHex);
       }
 
+      if (await isHungUp()) return;
+
       bindRoom(r);
       await r.setE2EEEnabled(true);
-      await audioSession?.startAudioSession?.();
+      if (await isHungUp()) return;
+      const systemManagesAudio = params.systemCall?.managesAudio === true;
+      if (!systemManagesAudio) await startOwnAudioSession();
+      if (await isHungUp()) return;
       await r.connect(params.url, params.token);
-      await r.localParticipant.setMicrophoneEnabled(true);
+      if (await isHungUp()) return;
+      if (params.systemCall) {
+        const activated = await params.systemCall.activate();
+        if (await isHungUp()) return;
+        if (!activated && systemManagesAudio) await startOwnAudioSession();
+        if (await isHungUp()) return;
+      }
+      if (!params.isMuted?.()) await r.localParticipant.setMicrophoneEnabled(true);
+      if (await isHungUp()) return;
       cameraEnabled = params.callType === 'video';
       if (cameraEnabled) {
         await r.localParticipant.setCameraEnabled(true, {
@@ -294,13 +343,14 @@ export function createNativeLiveKitAdapter(deps: NativeLiveKitAdapterDeps = {}):
     },
 
     async disconnect() {
+      generation += 1;
       const r = room;
       room = null;
       if (r) {
         unbindRoom(r);
         await r.disconnect();
       }
-      await audioSession?.stopAudioSession?.();
+      await stopOwnAudioSession();
       cameraEnabled = false;
     },
 

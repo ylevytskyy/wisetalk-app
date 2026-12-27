@@ -105,6 +105,90 @@ describe('CallEngine — Group Calls & MLS Epoch Rotation (M8 S3)', () => {
     vi.useRealTimers();
   });
 
+  it('does not enter the room when a group call is left while the join is on its way', async () => {
+    const callsApi = createFakeCallsApi();
+    const fake = createFakeAdapter();
+    const joined = await callsApi.joinCall!('jwt', 'gcall-1');
+    let join: () => void = () => undefined;
+    vi.mocked(callsApi.joinCall!).mockImplementation(() => new Promise((resolve) => (join = () => resolve(joined))));
+    const engine = new CallEngine({
+      callsApi,
+      realtime: { addCallListener: () => () => undefined },
+      getAccessToken: async () => 'jwt',
+      exportCallKey: async () => ({ epoch: 5, keyBytes: new Uint8Array(32), keyHex: 'a'.repeat(64) }),
+      createAdapter: () => fake.adapter,
+    });
+    const joining = engine.joinGroupCall('group-1', 'gcall-1', 'audio');
+    await vi.waitFor(() => expect(callsApi.joinCall).toHaveBeenCalledTimes(2));
+    let left: () => void = () => undefined;
+    vi.mocked(callsApi.leaveCall!).mockImplementationOnce(
+      () => new Promise((resolve) => (left = () => resolve({ callEnded: false, remainingParticipants: 1 }))),
+    );
+    const leaving = engine.leaveGroupCall();
+    join();
+    await joining;
+    left();
+    await leaving;
+    expect(fake.connected).toEqual([]);
+    // Once for the hang-up, once more because the join reached the server after it.
+    expect(callsApi.leaveCall).toHaveBeenCalledTimes(2);
+    expect(engine.getSnapshot().phase).toBe('ended');
+  });
+
+  it.each(['connect', 'E2EE_REQUIRED'] as const)('says why the call failed when the server reports the end first (%s)', async (cause) => {
+    let onFrame: (frame: CallServerFrame) => void = () => undefined;
+    const callsApi = createFakeCallsApi();
+    vi.mocked(callsApi.leaveCall!).mockImplementation(async () => {
+      onFrame({ type: 'call.ended', callId: 'gcall-1', conversationId: 'group-1', reason: 'completed' });
+      return { callEnded: true, remainingParticipants: 0 };
+    });
+    const fake = createFakeAdapter();
+    if (cause === 'connect') vi.mocked(fake.adapter.connect).mockRejectedValue(new Error('no microphone'));
+    const engine = new CallEngine({
+      callsApi,
+      realtime: { addCallListener: (listener) => ((onFrame = listener), () => undefined) },
+      getAccessToken: async () => 'jwt',
+      exportCallKey: async () => ({ epoch: 5, keyBytes: new Uint8Array(32), keyHex: 'a'.repeat(64) }),
+      createAdapter: () => fake.adapter,
+    });
+    const joining = engine.joinGroupCall('group-1', 'gcall-1', 'audio');
+    if (cause === 'connect') await expect(joining).rejects.toThrow('UNKNOWN');
+    else {
+      await joining;
+      fake.getHandlers().onE2eeViolation?.('E2EE_REQUIRED');
+      await vi.waitFor(() => expect(callsApi.leaveCall).toHaveBeenCalled());
+    }
+    const errorCode = cause === 'connect' ? 'UNKNOWN' : cause;
+    await vi.waitFor(() => expect(engine.getSnapshot()).toMatchObject({ phase: 'ended', errorCode }));
+    engine.dispose();
+  });
+
+  it('a late reply to leaving a connecting group call does not touch the next call', async () => {
+    const callsApi = createFakeCallsApi();
+    const engine = new CallEngine({
+      callsApi,
+      realtime: { addCallListener: () => () => undefined },
+      getAccessToken: async () => 'jwt',
+      exportCallKey: async () => ({ epoch: 5, keyBytes: new Uint8Array(32), keyHex: 'a'.repeat(64) }),
+      createAdapter: () => createFakeAdapter().adapter,
+    });
+    vi.mocked(callsApi.joinCall!).mockImplementation(() => new Promise(() => undefined));
+    void engine.joinGroupCall('group-1', 'gcall-0', 'audio');
+    await vi.waitFor(() => expect(callsApi.joinCall).toHaveBeenCalled());
+    let left: () => void = () => undefined;
+    vi.mocked(callsApi.leaveCall!).mockImplementationOnce(
+      () => new Promise((resolve) => (left = () => resolve({ callEnded: false, remainingParticipants: 1 }))),
+    );
+    const leaving = engine.leaveGroupCall();
+    await vi.waitFor(() => expect(callsApi.leaveCall).toHaveBeenCalled());
+    await engine.startGroupCall('group-2', 'audio');
+    left();
+    await leaving;
+    expect(engine.getSnapshot()).toMatchObject({ phase: 'active', conversationId: 'group-2' });
+    expect(engine.getSnapshot().activeGroupCalls['group-1']).toMatchObject({ callId: 'gcall-0', callType: 'audio' });
+    engine.dispose();
+  });
+
   it('runs stage-then-switch for non-removal commits, supersedes rapid commits, and switches immediately on removal', async () => {
     vi.useFakeTimers();
     const callsApi = createFakeCallsApi();

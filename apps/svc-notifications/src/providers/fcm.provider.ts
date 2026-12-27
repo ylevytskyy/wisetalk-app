@@ -1,5 +1,5 @@
 import { sign } from 'node:crypto';
-import type { PushPayload } from '../payload';
+import { toIncomingCallPushEvent, type PushPayload } from '../payload';
 import type { PushDeliveryProvider, PushSendResult, PushTokenRecord } from './types';
 
 export interface FcmProviderConfig {
@@ -35,18 +35,22 @@ function serializeDataFields(payload: PushPayload): Record<string, string> {
       startedAtMs: String(payload.startedAtMs),
     };
   }
-  const data: Record<string, string> = {
+  if (payload.type === 'callInvite') {
+    return { messageType: 'incomingCall', incomingCall: JSON.stringify(toIncomingCallPushEvent(payload)) };
+  }
+  return {
     type: payload.type,
     callId: payload.callId,
     conversationId: payload.conversationId,
     callType: payload.callType,
     expiresAtMs: String(payload.expiresAtMs),
   };
-  if (payload.roomName !== undefined) data['roomName'] = payload.roomName;
-  if (payload.livekitUrl !== undefined) data['livekitUrl'] = payload.livekitUrl;
-  if (payload.livekitToken !== undefined) data['livekitToken'] = payload.livekitToken;
-  if (payload.mlsEpoch !== undefined) data['mlsEpoch'] = String(payload.mlsEpoch);
-  return data;
+}
+
+/** A call push that arrives after the call stopped ringing would ring for nobody. */
+function androidOptions(payload: PushPayload): { priority: 'HIGH'; ttl?: string } {
+  if (payload.type === 'groupCallStarted') return { priority: 'HIGH' };
+  return { priority: 'HIGH', ttl: `${Math.max(0, Math.floor((payload.expiresAtMs - Date.now()) / 1000))}s` };
 }
 
 function isFcmUnregistered(status: number, body: unknown): boolean {
@@ -136,9 +140,7 @@ export class FcmPushProvider implements PushDeliveryProvider {
           message: {
             token: target.token,
             data: serializeDataFields(payload),
-            android: {
-              priority: 'HIGH',
-            },
+            android: androidOptions(payload),
           },
         }),
         signal: AbortSignal.timeout(this.timeoutMs),

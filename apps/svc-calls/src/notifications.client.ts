@@ -21,7 +21,9 @@ export class CallsNotificationsClient implements VoipPushGateway, OnApplicationS
 
   constructor(@Inject(APP_CONFIG) config: AppConfig) {
     this.client = new NotificationsServiceClient(config.notificationsGrpcAddress, grpc.credentials.createInsecure());
-    this.deadlineMs = config.upstreamDeadlineMs ?? 3000;
+    // Nobody waits for a push, and Apple or Google may take up to two 5 s requests. Giving up earlier
+    // would let a cancel leave while the invite is still being sent.
+    this.deadlineMs = config.upstreamDeadlineMs ?? 12_000;
   }
 
   async sendVoipPush(dispatch: VoipPushDispatch): Promise<void> {

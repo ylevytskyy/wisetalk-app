@@ -108,26 +108,57 @@ describe('FcmPushProvider', () => {
     expect(fcmRequests[0]!.url).toBe('/v1/projects/wisetalk-test/messages:send');
     expect(fcmRequests[0]!.headers['authorization']).toBe('Bearer mock-google-access-token');
     const body = JSON.parse(fcmRequests[0]!.body);
-    expect(body).toEqual({
-      message: {
-        token: 'fcm-device-token-abc',
-        data: {
-          type: 'callInvite',
-          callId: 'call-99',
-          conversationId: 'conv-42',
-          callType: 'audio',
-          roomName: 'wt-call-call-99',
-          livekitUrl: 'wss://lk.example.test',
-          livekitToken: 'lk-jwt',
-          mlsEpoch: '5',
-          expiresAtMs: '1790000060000',
-        },
-        android: {
-          priority: 'HIGH',
-        },
+    // The envelope expo-callkit-telecom parses: the event is a JSON string, as FCM data holds only strings.
+    expect(Object.keys(body.message.data).sort()).toEqual(['incomingCall', 'messageType']);
+    expect(body.message.data.messageType).toBe('incomingCall');
+    expect(JSON.parse(body.message.data.incomingCall)).toEqual({
+      eventId: 'call-99',
+      serverCallId: 'call-99',
+      hasVideo: false,
+      caller: { id: 'conv-42', displayName: 'WiseTalk Call' },
+      metadata: {
+        callId: 'call-99',
+        conversationId: 'conv-42',
+        callType: 'audio',
+        roomName: 'wt-call-call-99',
+        livekitUrl: 'wss://lk.example.test',
+        livekitToken: 'lk-jwt',
+        mlsEpoch: 5,
+        expiresAtMs: 1_790_000_060_000,
       },
     });
+    expect(body.message.android).toEqual({ priority: 'HIGH', ttl: '0s' });
     expect(body.message.notification).toBeUndefined();
+  });
+
+  it('sends a cancel as flat data for the background task, and lets no call push outlive its ring window', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const { baseUrl, fcmRequests } = await startMockGoogle(() => ({ status: 200, body: {} }));
+    const provider = new FcmPushProvider({
+      projectId: 'wisetalk-test',
+      clientEmail: 'fcm@wisetalk-test.iam.gserviceaccount.com',
+      privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      tokenUri: `${baseUrl}/token`,
+      endpoint: baseUrl,
+    });
+    const expiresAtMs = Date.now() + 30_000;
+
+    await provider.send(
+      { deviceId: 'dev-android-1', accountId: 'acc-1', platform: 'android', tokenKind: 'fcm', token: 'tok' },
+      { type: 'callEnded', callId: 'call-99', conversationId: 'conv-42', callType: 'audio', expiresAtMs },
+    );
+
+    const { message } = JSON.parse(fcmRequests[0]!.body);
+    expect(message.data).toEqual({
+      type: 'callEnded',
+      callId: 'call-99',
+      conversationId: 'conv-42',
+      callType: 'audio',
+      expiresAtMs: String(expiresAtMs),
+    });
+    const ttlSeconds = Number(/^(\d+)s$/.exec(message.android.ttl)![1]);
+    expect(ttlSeconds).toBeGreaterThan(20);
+    expect(ttlSeconds).toBeLessThanOrEqual(30);
   });
 
   it('returns unregistered when FCM responds with UNREGISTERED error code', async () => {

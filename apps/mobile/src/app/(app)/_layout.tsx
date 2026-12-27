@@ -43,6 +43,7 @@ import {
   IDLE_DEVICES_ENGINE,
 } from '../../config/devices';
 import { createMobileGroupsEngine, getGroupsEngineOverride, IDLE_GROUPS_ENGINE } from '../../config/groups';
+import { startSystemCalls } from '../../config/system-calls';
 
 const SPLIT_PANE_BREAKPOINT = 768;
 
@@ -86,6 +87,7 @@ export default function AppLayout() {
     let activeCall: CallEngine | undefined;
     let activeGroups: GroupsEngine | undefined;
     let activeDevices: DevicesEngine | undefined;
+    let activeSystemCalls: ReturnType<typeof startSystemCalls>;
     const getAccessToken = async () => {
       try {
         return await auth.getAccessToken();
@@ -184,6 +186,7 @@ export default function AppLayout() {
           getAccessToken,
           realtime: sharedRealtime,
           chatEngine: chat,
+          systemCallFor: (callId) => activeSystemCalls?.mediaFor(callId),
         });
         const devices = createMobileDevicesEngine({
           getAccessToken,
@@ -215,13 +218,15 @@ export default function AppLayout() {
         activeGroups = groups;
         activeDevices = devices;
         setLiveEngines({ chat, call, groups, devices });
-        void chat.start().catch(() => undefined);
+        const ready = chat.start().catch(() => undefined);
+        activeSystemCalls = startSystemCalls({ deviceId, engine: call, getAccessToken, ready });
       })
       .catch(() => undefined);
 
     return () => {
       cancelled = true;
       activeDevices?.stopRealtimeListeners();
+      activeSystemCalls?.dispose();
       activeCall?.dispose();
       activeChat?.stop();
       setLiveEngines(undefined);

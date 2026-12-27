@@ -14,6 +14,17 @@ export interface LiveKitConnectParams {
   keyHex: string;
   callType: CallMediaKind;
   keyIndex?: number;
+  /** Asked when the microphone is about to start: the user can mute while the call is connecting. */
+  isMuted?: () => boolean;
+  /** Set when the phone's own call screen shows this call (native only). */
+  systemCall?: SystemCallMedia;
+}
+
+export interface SystemCallMedia {
+  /** The system starts and stops the audio session itself (CallKit). */
+  managesAudio: boolean;
+  /** Call once the room is connected and before the microphone starts. False when the system did not take the call. */
+  activate(): Promise<boolean>;
 }
 
 export interface RemoteTrackInfo {

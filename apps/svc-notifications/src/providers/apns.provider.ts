@@ -1,6 +1,6 @@
 import { sign } from 'node:crypto';
 import * as http2 from 'node:http2';
-import type { PushPayload } from '../payload';
+import { toIncomingCallPushEvent, type PushPayload } from '../payload';
 import type { PushDeliveryProvider, PushSendResult, PushTokenRecord } from './types';
 
 export interface ApnsProviderConfig {
@@ -87,7 +87,7 @@ export class ApnsPushProvider implements PushDeliveryProvider {
           },
           wisetalk: payload,
         }
-      : payload;
+      : { incomingCall: toIncomingCallPushEvent(payload) };
     const body = Buffer.from(JSON.stringify(bodyObj), 'utf8');
     const session = this.getSession();
     const expirationSec =

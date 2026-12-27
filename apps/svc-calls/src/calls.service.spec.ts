@@ -46,6 +46,7 @@ describe('CallsService (Postgres + Valkey Testcontainers)', () => {
     ringTimeoutMs?: number;
     activeLockTtlMs?: number;
     now?: () => number;
+    sendVoipPush?: (dispatch: VoipPushDispatch) => Promise<void>;
   } = {}) {
     const membersByConv = opts.membersByConv ?? {};
     const pushes: VoipPushDispatch[] = [];
@@ -63,6 +64,7 @@ describe('CallsService (Postgres + Valkey Testcontainers)', () => {
     const notifications: VoipPushGateway = {
       sendVoipPush: async (dispatch) => {
         pushes.push(dispatch);
+        await opts.sendVoipPush?.(dispatch);
       },
     };
     const livekit = new LiveKitService({
@@ -213,6 +215,10 @@ describe('CallsService (Postgres + Valkey Testcontainers)', () => {
       const accepted = (fulfilled[0] as PromiseFulfilledResult<Awaited<ReturnType<CallsService['acceptCall']>>>).value;
       const acceptedDev = r1.status === 'fulfilled' ? bobDev1 : bobDev2;
       const otherBobDev = acceptedDev === bobDev1 ? bobDev2 : bobDev1;
+      // The device that did not answer stops ringing even when only the push woke it.
+      await vi.waitFor(() => {
+        expect(pushes.filter((p) => p.kind === 'cancel').map((p) => p.deviceId)).toEqual([otherBobDev]);
+      });
       const calleeClaims = await verifier.verify(accepted.livekitToken);
       const calleeStart = calleeClaims.iat ?? calleeClaims.nbf!;
       expect(calleeClaims.sub).toBe(acceptedDev);
@@ -257,6 +263,55 @@ describe('CallsService (Postgres + Valkey Testcontainers)', () => {
     } finally {
       await Promise.all([aliceSub.stop(), bob1Sub.stop(), bob2Sub.stop()]);
     }
+  });
+
+  it('answers the caller while the push service hangs, and sends the cancel only after the invite', async () => {
+    const aliceAcc = randomUUID();
+    const bobAcc = randomUUID();
+    const aliceDev = randomUUID();
+    const bobDev = randomUUID();
+    const convId = randomUUID();
+    const sent: string[] = [];
+    let releaseInvite = (): void => undefined;
+    const { service } = createHarness({
+      membersByConv: {
+        [convId]: [
+          { accountId: aliceAcc, deviceId: aliceDev },
+          { accountId: bobAcc, deviceId: bobDev },
+        ],
+      },
+      sendVoipPush: async (dispatch) => {
+        sent.push(dispatch.kind);
+        if (dispatch.kind === 'invite') {
+          await new Promise<void>((_resolve, reject) => {
+            releaseInvite = () => reject(new Error('push service timed out'));
+          });
+        }
+      },
+    });
+
+    const answeredInTime = async <T>(work: Promise<T>): Promise<T> =>
+      Promise.race([
+        work,
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('the caller waits for the push')), 1_500)),
+      ]);
+
+    const started = await answeredInTime(
+      service.startCall({
+        conversationId: convId,
+        callerAccountId: aliceAcc,
+        callerDeviceId: aliceDev,
+        callType: 'audio',
+        mlsEpoch: 1,
+      }),
+    );
+    expect(started.state).toBe('RINGING');
+
+    await answeredInTime(service.cancelCall(started.callId, aliceAcc, aliceDev));
+    expect(sent).toEqual(['invite']);
+
+    releaseInvite();
+    await vi.waitFor(() => expect(sent).toEqual(['invite', 'cancel']));
   });
 
   it('enforces per-Account CALLER_BUSY and CALLEE_BUSY locks and auto-clears when active lock TTL expires', async () => {
