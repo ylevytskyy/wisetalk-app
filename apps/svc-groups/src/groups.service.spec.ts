@@ -1298,6 +1298,7 @@ describe('GroupsService (Testcontainers Postgres)', () => {
     it('still answers a repeat of a change recorded before digests were kept', async () => {
       await service.addMembers(addCarol());
       await pool.query(`UPDATE groups.commit_idempotency SET request_digest = ''`);
+      messaging.accepted.clear();
 
       expect(await service.addMembers(addCarol())).toMatchObject({ epoch: 2 });
       expect(messaging.commits).toHaveLength(1);

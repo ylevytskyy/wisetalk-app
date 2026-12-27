@@ -33,7 +33,7 @@ same request was refused, so the two services disagreed for good and the device 
 ## Existing behavior inventory
 | # | Behavior (kind) | Old location | New location | Status | Evidence |
 |---|---|---|---|---|---|
-| I1 | A repeat of a fully recorded change gets its first epoch (flow) | `findIdempotentCommit` | same | preserved | D1 |
+| I1 | A repeat of a fully recorded change gets its first epoch (flow) | `findIdempotentCommit` | `findRecorded`, matches the whole request | preserved | D1 |
 | I2 | A change on an old epoch is refused with EPOCH_CONFLICT (error) | `submitCommit` in `svc-messaging` | same | preserved | D2 |
 | I3 | Role, size, ownership and invite checks refuse as before (error) | `groups.service.ts` | same | preserved | D1 |
 | I4 | A removed or leaving member is evicted from calls (flow) | `removeMember`, `leaveGroup` | same | preserved | D1 |
@@ -92,8 +92,8 @@ Not from a ticket.
 ## Known limits
 - Only the device that made the change can complete it, by repeating the request.
 - A change accepted before this version, or more than 30 days ago, cannot be completed this way.
-- An id already used in another group is no longer refused by itself: the request goes through all checks as a new one.
-- `svc-messaging` must be deployed before `svc-groups`, and the old `svc-groups` stopped before its new migration runs.
+- A different request that reuses an id is no longer answered or refused because of the id alone: it goes through all checks as a new one.
+- `svc-messaging` must be deployed before `svc-groups`, and the old `svc-groups` stopped before migration 0002 runs. The old `svc-groups` cannot record group changes on the new schema, so a rollback must restore the old key first.
 - The two services are tested apart, each against a stand-in for the other; the gRPC contract is tested on both sides.
 
 ## Open items and blockers
