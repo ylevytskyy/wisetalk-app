@@ -867,11 +867,11 @@ describe('GroupsService (Testcontainers Postgres)', () => {
       };
     };
     /** Makes the next join fail before svc-messaging gets it, with an outcome svc-groups cannot know. */
-    const loseNextJoin = () => {
+    const loseNextJoin = (error = new Error('deadline exceeded')) => {
       const submit = messaging.submitGroupCommit.bind(messaging);
       messaging.submitGroupCommit = async () => {
         messaging.submitGroupCommit = submit;
-        throw new Error('deadline exceeded');
+        throw error;
       };
     };
 
@@ -961,6 +961,71 @@ describe('GroupsService (Testcontainers Postgres)', () => {
       expect(await accounts()).toEqual(['acc-alice', 'acc-carol']);
       expect(await useCount(inviteId)).toBe(1);
       await expect(join(token, 'bob', 2)).rejects.toMatchObject({ code: 'INVITE_EXHAUSTED' });
+    });
+
+    it('counts one use when the first try is recorded while its repeat is being checked', async () => {
+      const { token, inviteId } = await link(1);
+      const list = identity.listAccountDevicesWithKeys.bind(identity);
+      identity.listAccountDevicesWithKeys = async (ids) => {
+        identity.listAccountDevicesWithKeys = list;
+        await join(token, 'bob');
+        return list(ids);
+      };
+
+      expect(await join(token, 'bob')).toMatchObject({ epoch: 2 });
+      expect(await useCount(inviteId)).toBe(1);
+      expect((await pool.query('SELECT 1 FROM groups.invite_reservations')).rowCount).toBe(0);
+    });
+
+    it.each(['revoked', 'expired'])('refuses a joiner when the link is %s after the first look at it', async (how) => {
+      const { token, inviteId } = await link(0, nowMs + 1000);
+      const list = identity.listAccountDevicesWithKeys.bind(identity);
+      identity.listAccountDevicesWithKeys = async (ids) => {
+        if (how === 'revoked') await service.revokeInviteLink({ conversationId: convId, actorAccountId: alice, inviteId });
+        else nowMs += 2000;
+        return list(ids);
+      };
+
+      await expect(join(token, 'bob')).rejects.toMatchObject({ code: how === 'revoked' ? 'INVITE_REVOKED' : 'INVITE_EXPIRED' });
+      expect(messaging.commits).toEqual([]);
+    });
+
+    it('gives the use back when a member mailbox is full', async () => {
+      const { token, inviteId } = await link(1);
+      loseNextJoin(Object.assign(new Error('MAILBOX_FULL'), { code: 8, details: 'MAILBOX_FULL' }));
+      await expect(join(token, 'bob')).rejects.toThrow('MAILBOX_FULL');
+      expect(await useCount(inviteId)).toBe(0);
+    });
+
+    it('holds the use for a minute after the last repeat, not the first try', async () => {
+      const { token } = await link(1);
+      for (let i = 0; i < 2; i++) {
+        loseNextJoin();
+        await expect(join(token, 'bob')).rejects.toThrow('deadline exceeded');
+        nowMs += 40_000;
+      }
+      await expect(join(token, 'carol')).rejects.toMatchObject({ code: 'INVITE_EXHAUSTED' });
+    });
+
+    it('records an accepted join even when someone else has taken its use since', async () => {
+      const { token, inviteId } = await link(1);
+      afterAccepted(async () => {
+        throw new Error('answer lost');
+      });
+      await expect(join(token, 'bob')).rejects.toThrow('answer lost');
+      nowMs += 61_000;
+      await join(token, 'carol', 2);
+
+      await join(token, 'bob');
+      expect(await accounts()).toEqual(['acc-alice', 'acc-bob', 'acc-carol']);
+      expect(await useCount(inviteId)).toBe(2);
+    });
+
+    it('lets nobody into a closed group', async () => {
+      const { token } = await link(0);
+      await pool.query('UPDATE groups.groups SET closed_at = now() WHERE conversation_id = $1', [convId]);
+      await expect(join(token, 'bob')).rejects.toMatchObject({ code: 'GROUP_CLOSED' });
+      expect(messaging.commits).toEqual([]);
     });
 
     it('takes no more uses than the link has when many join at once', async () => {

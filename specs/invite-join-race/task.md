@@ -66,7 +66,7 @@ stopped working in between, the person got the messages of the group but was not
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
 | E1 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | EXEC | REFUTED, as expected: 6 of the new tests | `evidence/red.log` | before the fix |
-| E2 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | EXEC | VERIFIED | `evidence/d1.log` | 47 tests |
+| E2 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | EXEC | VERIFIED | `evidence/d1.log` | 54 tests |
 | E3 | `pnpm nx run-many -t test lint typecheck build -p svc-groups edge --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | current |
 
 Security: secrets PASS; dependencies SKIP, none changed; network SKIP, no call added; permissions PASS, none changed;
@@ -84,8 +84,10 @@ Refute pass: pending
 Not from a ticket.
 
 ## Known limits
-- A join that got no answer holds its use of the link for up to a minute, then someone else can take it. If that join was in fact accepted and is repeated later still, it is recorded over the limit.
+- A join that got no answer holds its use of the link for a minute after its last try, then the next person to join can take it. If that join was in fact accepted and is repeated later still, it is recorded over the limit.
 - A join is completed only when the joining device repeats it, and not in a group that was closed meanwhile.
+- Before the link is checked, `svc-messaging` is asked only whether it accepted this very request earlier; that changes nothing there.
+- While old and new versions of `svc-groups` run together, the old one still has the bug.
 - The two services are tested apart, `svc-messaging` by a stand-in.
 
 ## Open items and blockers

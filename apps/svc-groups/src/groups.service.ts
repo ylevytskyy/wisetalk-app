@@ -14,11 +14,12 @@ import {
 } from './groups.errors';
 import type { GroupsCallsGateway } from './calls.client';
 import type { GroupsIdentityGateway, IdentityDeviceInfo } from './identity.client';
-import type {
-  AcceptedGroupCommit,
-  GroupsMessagingGateway,
-  MessagingDeviceInput,
-  MessagingTargetedEnvelopeInput,
+import {
+  isDefiniteRefusal,
+  type AcceptedGroupCommit,
+  type GroupsMessagingGateway,
+  type MessagingDeviceInput,
+  type MessagingTargetedEnvelopeInput,
 } from './messaging.client';
 
 export interface GroupsServiceDeps {
@@ -301,8 +302,13 @@ export class GroupsService {
    * Finds the epoch of a change this service already recorded for exactly this request. Another request may carry
    * the same envelope id: every member sees it. Rows from before the digest was kept have an empty one.
    */
-  private async findRecorded(envelopeId: string, conversationId: string, requestDigest: Buffer): Promise<number | undefined> {
-    const { rows } = await this.pool.query<{ result_epoch: string }>(
+  private async findRecorded(
+    envelopeId: string,
+    conversationId: string,
+    requestDigest: Buffer,
+    db: Pool | PoolClient = this.pool,
+  ): Promise<number | undefined> {
+    const { rows } = await db.query<{ result_epoch: string }>(
       `SELECT result_epoch FROM groups.commit_idempotency
        WHERE envelope_id = $1 AND conversation_id = $2 AND request_digest IN ($3, ''::bytea)
        ORDER BY length(request_digest) DESC
@@ -1227,14 +1233,16 @@ export class GroupsService {
   /**
    * Takes one use of an invite link before svc-messaging is asked: this is the moment that decides whether the link
    * still lets the joiner in. A repeat of the same request keeps the use it already took.
+   * Returns false when the same request was recorded meanwhile, so nothing is left to do.
    */
-  private async reserveInviteUse(inviteId: string, requestDigest: Buffer): Promise<void> {
-    await this.withTx(async (client) => {
+  private async reserveInviteUse(inviteId: string, envelopeId: string, requestDigest: Buffer): Promise<boolean> {
+    return this.withTx(async (client) => {
       const invite = await this.lockInvite(client, inviteId);
+      if ((await this.findRecorded(envelopeId, invite.conversation_id, requestDigest, client)) !== undefined) return false;
       const now = new Date(this.now());
       const abandoned = await client.query(
-        `DELETE FROM groups.invite_reservations WHERE invite_id = $1 AND request_digest <> $2 AND created_at < $3`,
-        [inviteId, requestDigest, new Date(now.getTime() - INVITE_RESERVATION_TTL_MS)],
+        `DELETE FROM groups.invite_reservations WHERE invite_id = $1 AND created_at < $2`,
+        [inviteId, new Date(now.getTime() - INVITE_RESERVATION_TTL_MS)],
       );
       const kept = await client.query(
         `UPDATE groups.invite_reservations SET created_at = $3 WHERE invite_id = $1 AND request_digest = $2`,
@@ -1249,6 +1257,7 @@ export class GroupsService {
         );
       }
       await client.query(`UPDATE groups.invites SET use_count = $2 WHERE id = $1`, [inviteId, usedByOthers + 1]);
+      return true;
     });
   }
 
@@ -1321,7 +1330,9 @@ export class GroupsService {
       if (projectedDevices.size > MAX_GROUP_DEVICES) {
         throw new GroupsError('GROUP_SIZE_LIMIT');
       }
-      await this.reserveInviteUse(invite.id, requestDigest);
+      if (!(await this.reserveInviteUse(invite.id, input.envelopeId, requestDigest))) {
+        return this.getGroup(group.conversation_id, input.joinerAccountId);
+      }
     }
 
     const committed =
@@ -1340,9 +1351,8 @@ export class GroupsService {
             requestDigest,
           })
           .catch(async (err: unknown) => {
-            // Only a mapped GroupsError means the join did not happen. After anything else a repeat may still find it
-            // accepted, so the use stays reserved.
-            if (err instanceof GroupsError) {
+            // When the outcome is unknown a repeat may still find the join accepted, so its use stays reserved.
+            if (isDefiniteRefusal(err)) {
               await this.withTx((client) => this.settleInviteUse(client, invite.id, requestDigest, false)).catch(() => undefined);
             }
             throw err;
