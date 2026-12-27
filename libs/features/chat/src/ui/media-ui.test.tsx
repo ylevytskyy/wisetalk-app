@@ -167,7 +167,11 @@ describe('VoiceRecorder', () => {
       start: async (onAmp) => {
         onAmp?.(0.6);
         return {
-          stop: async () => recorded,
+          stop: async () => {
+            // A real recorder needs a moment to hand over the file.
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return recorded;
+          },
           cancel: cancelSpy,
         };
       },
@@ -184,8 +188,9 @@ describe('VoiceRecorder', () => {
     expect(await screen.findByTestId('voice-recorder-stop')).toBeOnTheScreen();
     fireEvent.press(screen.getByTestId('voice-recorder-stop'));
 
-    const sendBtn = await screen.findByTestId('voice-recorder-send');
-    fireEvent.press(sendBtn);
+    // Send appears at once but stays disabled until the file is there.
+    await waitFor(() => expect(screen.getByTestId('voice-recorder-send')).toBeEnabled());
+    fireEvent.press(screen.getByTestId('voice-recorder-send'));
     expect(onSend).toHaveBeenCalledWith(recorded);
     expect(cancelSpy).not.toHaveBeenCalled();
   });
