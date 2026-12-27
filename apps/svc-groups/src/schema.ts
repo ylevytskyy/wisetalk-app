@@ -85,6 +85,22 @@ export const invites = serviceSchema.table(
 );
 
 /**
+ * Uses of an invite link taken by joins that svc-messaging has not answered yet. They are already counted in
+ * `use_count`; the row lets a join that did not happen give its use back.
+ */
+export const inviteReservations = serviceSchema.table(
+  'invite_reservations',
+  {
+    inviteId: uuid('invite_id')
+      .notNull()
+      .references(() => invites.id, { onDelete: 'cascade' }),
+    requestDigest: bytea('request_digest').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [primaryKey({ name: 'invite_reservations_pk', columns: [t.inviteId, t.requestDigest] })],
+);
+
+/**
  * Recorded commits, to prevent split-brain retries across svc-messaging. The digest of the whole request is part
  * of the key, because every member of a group sees the envelope ids of its commits and could use one again.
  */

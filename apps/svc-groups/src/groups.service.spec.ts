@@ -821,84 +821,158 @@ describe('GroupsService (Testcontainers Postgres)', () => {
     expect(messaging.commits).toHaveLength(0);
   });
 
-  it('rolls back joinByInviteLink when the invite is concurrently revoked or exhausted before DB commit', async () => {
-    const alice = randomUUID();
-    const aliceDev = randomUUID();
-    const dave = randomUUID();
-    const daveDev = randomUUID();
-    const eve = randomUUID();
-    const eveDev = randomUUID();
-    const convId = randomUUID();
+  describe('an invite link that stops working while someone joins', () => {
+    const alice = 'acc-alice';
+    let convId: string;
 
-    await service.createGroup({
-      conversationId: convId,
-      creatorAccountId: alice,
-      creatorDeviceId: aliceDev,
-      initialEpoch: 1,
-      members: [],
-      welcomes: [],
-      encryptedMetadata: Buffer.from('meta'),
-      groupInfo: Buffer.from('gi-1'),
+    beforeEach(async () => {
+      convId = randomUUID();
+      identity.register(alice, 'dev-alice');
+      await service.createGroup({
+        conversationId: convId,
+        creatorAccountId: alice,
+        creatorDeviceId: 'dev-alice',
+        initialEpoch: 1,
+        members: [],
+        welcomes: [],
+        encryptedMetadata: Buffer.from('meta'),
+        groupInfo: Buffer.from('gi1'),
+      });
     });
 
-    // Case 1: invite revoked mid-flight between initial check and DB transaction.
-    const revokingInvite = await service.createInviteLink({
-      conversationId: convId,
-      actorAccountId: alice,
-      expiresAtMs: 0,
-      maxUses: 1,
-    });
+    const link = (maxUses: number, expiresAtMs = 0) =>
+      service.createInviteLink({ conversationId: convId, actorAccountId: alice, expiresAtMs, maxUses });
+    const join = (token: string, name: string, expectedEpoch = 1) =>
+      service.joinByInviteLink({
+        token,
+        joinerAccountId: `acc-${name}`,
+        joinerDeviceId: `dev-${name}`,
+        expectedEpoch,
+        envelopeId: `join-${name}`,
+        commitPayload: Buffer.from(`ext ${name}`),
+        groupInfo: Buffer.from(`gi ${name}`),
+      });
+    const accounts = async () => (await service.getGroup(convId, alice)).members.map((m) => m.accountId).sort();
+    const useCount = async (inviteId: string) =>
+      (await pool.query<{ use_count: number }>('SELECT use_count FROM groups.invites WHERE id = $1', [inviteId])).rows[0]!.use_count;
 
-    const origSubmit = messaging.submitGroupCommit.bind(messaging);
-    messaging.submitGroupCommit = async (input) => {
-      const res = await origSubmit(input);
-      await pool.query('UPDATE groups.invites SET revoked_at = $2 WHERE id = $1', [
-        revokingInvite.inviteId,
-        new Date(nowMs),
-      ]);
-      return res;
+    /** Runs `meanwhile` once, right after svc-messaging accepted the next join. */
+    const afterAccepted = (meanwhile: () => Promise<unknown>) => {
+      const submit = messaging.submitGroupCommit.bind(messaging);
+      messaging.submitGroupCommit = async (input) => {
+        messaging.submitGroupCommit = submit;
+        const res = await submit(input);
+        await meanwhile();
+        return res;
+      };
+    };
+    /** Makes the next join fail before svc-messaging gets it, with an outcome svc-groups cannot know. */
+    const loseNextJoin = () => {
+      const submit = messaging.submitGroupCommit.bind(messaging);
+      messaging.submitGroupCommit = async () => {
+        messaging.submitGroupCommit = submit;
+        throw new Error('deadline exceeded');
+      };
     };
 
-    await expect(
-      service.joinByInviteLink({
-        token: revokingInvite.token,
-        joinerAccountId: dave,
-        joinerDeviceId: daveDev,
-        expectedEpoch: 1,
-        envelopeId: 'race-revoked-dave',
-        commitPayload: Buffer.from('ext-commit'),
-        groupInfo: Buffer.from('gi-2'),
-      }),
-    ).rejects.toMatchObject({ code: 'INVITE_REVOKED' });
+    it('records a join accepted before the link was revoked', async () => {
+      const { token, inviteId } = await link(0);
+      afterAccepted(() => service.revokeInviteLink({ conversationId: convId, actorAccountId: alice, inviteId }));
 
-    await expect(service.getGroup(convId, dave)).rejects.toMatchObject({ code: 'NOT_A_MEMBER' });
-
-    // Case 2: invite exhausted mid-flight by a concurrent joiner.
-    const exhaustingInvite = await service.createInviteLink({
-      conversationId: convId,
-      actorAccountId: alice,
-      expiresAtMs: 0,
-      maxUses: 1,
+      expect(await join(token, 'bob')).toMatchObject({ epoch: 2 });
+      expect(await accounts()).toEqual(['acc-alice', 'acc-bob']);
+      expect(await useCount(inviteId)).toBe(1);
+      await expect(join(token, 'carol', 2)).rejects.toMatchObject({ code: 'INVITE_REVOKED' });
     });
-    messaging.submitGroupCommit = async (input) => {
-      const res = await origSubmit(input);
-      await pool.query('UPDATE groups.invites SET use_count = 1 WHERE id = $1', [exhaustingInvite.inviteId]);
-      return res;
-    };
 
-    await expect(
-      service.joinByInviteLink({
-        token: exhaustingInvite.token,
-        joinerAccountId: eve,
-        joinerDeviceId: eveDev,
-        expectedEpoch: 2,
-        envelopeId: 'race-exhausted-eve',
-        commitPayload: Buffer.from('ext-commit'),
-        groupInfo: Buffer.from('gi-3'),
-      }),
-    ).rejects.toMatchObject({ code: 'INVITE_EXHAUSTED' });
+    it('records a join accepted before the link expired', async () => {
+      const { token } = await link(0, nowMs + 1000);
+      afterAccepted(async () => {
+        nowMs += 2000;
+      });
 
-    await expect(service.getGroup(convId, eve)).rejects.toMatchObject({ code: 'NOT_A_MEMBER' });
+      await join(token, 'bob');
+      expect(await accounts()).toEqual(['acc-alice', 'acc-bob']);
+    });
+
+    it('refuses a second person before svc-messaging while the first takes the last use', async () => {
+      const { token, inviteId } = await link(1);
+      afterAccepted(async () => {
+        await expect(join(token, 'carol', 2)).rejects.toMatchObject({ code: 'INVITE_EXHAUSTED' });
+      });
+
+      await join(token, 'bob');
+      expect(messaging.commits.map((c) => c.envelopeId)).toEqual(['join-bob']);
+      expect(await accounts()).toEqual(['acc-alice', 'acc-bob']);
+      expect(await useCount(inviteId)).toBe(1);
+    });
+
+    it.each(['revoked', 'expired'])('completes a half-recorded join on a repeat after the link was %s', async (how) => {
+      const { token, inviteId } = await link(1, nowMs + 1000);
+      afterAccepted(async () => {
+        throw new Error('answer lost');
+      });
+      await expect(join(token, 'bob')).rejects.toThrow('answer lost');
+      if (how === 'revoked') await service.revokeInviteLink({ conversationId: convId, actorAccountId: alice, inviteId });
+      else nowMs += 2000;
+
+      expect(await join(token, 'bob')).toMatchObject({ epoch: 2 });
+      expect(await accounts()).toEqual(['acc-alice', 'acc-bob']);
+      expect(await useCount(inviteId)).toBe(1);
+    });
+
+    it('gives the use back when svc-messaging refuses the join', async () => {
+      const { token, inviteId } = await link(1);
+      await expect(join(token, 'bob', 7)).rejects.toMatchObject({ code: 'EPOCH_CONFLICT' });
+      expect(await useCount(inviteId)).toBe(0);
+
+      await join(token, 'carol');
+      expect(await accounts()).toEqual(['acc-alice', 'acc-carol']);
+    });
+
+    it('keeps the use of a join with an unknown outcome for its repeat', async () => {
+      const { token, inviteId } = await link(1);
+      loseNextJoin();
+      await expect(join(token, 'bob')).rejects.toThrow('deadline exceeded');
+      await expect(join(token, 'carol')).rejects.toMatchObject({ code: 'INVITE_EXHAUSTED' });
+
+      await join(token, 'bob');
+      expect(await accounts()).toEqual(['acc-alice', 'acc-bob']);
+      expect(await useCount(inviteId)).toBe(1);
+    });
+
+    it('does not let a join with an unknown outcome through once the link was revoked', async () => {
+      const { token, inviteId } = await link(1);
+      loseNextJoin();
+      await expect(join(token, 'bob')).rejects.toThrow('deadline exceeded');
+      await service.revokeInviteLink({ conversationId: convId, actorAccountId: alice, inviteId });
+
+      await expect(join(token, 'bob')).rejects.toMatchObject({ code: 'INVITE_REVOKED' });
+      expect(messaging.commits).toEqual([]);
+    });
+
+    it('frees the use of a join that never came back after a minute', async () => {
+      const { token, inviteId } = await link(1);
+      loseNextJoin();
+      await expect(join(token, 'bob')).rejects.toThrow('deadline exceeded');
+      nowMs += 61_000;
+
+      await join(token, 'carol');
+      expect(await accounts()).toEqual(['acc-alice', 'acc-carol']);
+      expect(await useCount(inviteId)).toBe(1);
+      await expect(join(token, 'bob', 2)).rejects.toMatchObject({ code: 'INVITE_EXHAUSTED' });
+    });
+
+    it('takes no more uses than the link has when many join at once', async () => {
+      const { token, inviteId } = await link(2);
+      const names = ['b', 'c', 'd', 'e', 'f'];
+      const results = await Promise.allSettled(names.map((n) => join(token, n)));
+
+      const joined = results.filter((r) => r.status === 'fulfilled').length;
+      expect(joined).toBe(1); // the others meet the new epoch or the limit
+      expect(await accounts()).toHaveLength(2);
+      expect(await useCount(inviteId)).toBe(1);
+    });
   });
 
   it('guards groups.groups current_epoch and group_info updates monotonically against out-of-order writes', async () => {

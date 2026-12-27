@@ -18,6 +18,8 @@ export type GroupRoleString = 'ADMIN' | 'MEMBER';
 export const MAX_ID_LENGTH = 128;
 export const MAX_GROUP_ACCOUNTS = 256;
 export const MAX_GROUP_DEVICES = 1_280;
+/** How long a join with an unknown outcome keeps its use of an invite link. Far above the deadline of one call. */
+export const INVITE_RESERVATION_TTL_MS = 60_000;
 export const MAX_METADATA_BYTES = 64 * 1024;
 export const MAX_GROUP_INFO_BYTES = 512 * 1024;
 export const MAX_COMMIT_WELCOME_BYTES = 512 * 1024;
