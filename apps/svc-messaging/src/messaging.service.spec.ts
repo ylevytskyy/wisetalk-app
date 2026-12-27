@@ -565,4 +565,114 @@ describe('svc-messaging services (Postgres + Valkey Testcontainers)', () => {
     });
     expect(appRes.deliveredCount).toBe(1);
   });
+
+  describe('remembered commits', () => {
+    const digest = randomBytes(32);
+    const setup = async () => {
+      const ids = { convId: randomUUID(), alice: randomUUID(), aliceDev: randomUUID(), bob: randomUUID(), bobDev: randomUUID() };
+      await conversations.createConversation({
+        conversationId: ids.convId,
+        creatorAccountId: ids.alice,
+        creatorDeviceId: ids.aliceDev,
+        kind: 'group',
+        initialEpoch: 1,
+        members: [{ accountId: ids.bob, deviceId: ids.bobDev }],
+        welcomes: [],
+      });
+      const leave = {
+        conversationId: ids.convId,
+        senderDeviceId: ids.bobDev,
+        expectedEpoch: 1,
+        envelopeId: randomUUID(),
+        commitPayload: randomBytes(64),
+        welcomes: [],
+        addMembers: [],
+        removeDeviceIds: [ids.bobDev],
+        callerService: 'svc-groups',
+        requestDigest: digest,
+      };
+      const { conversationId, senderDeviceId, envelopeId } = leave;
+      return { ...ids, leave, key: { conversationId, senderDeviceId, envelopeId, requestDigest: digest } };
+    };
+
+    it('answers a repeated commit with its first result, even from a sender it removed', async () => {
+      const { convId, aliceDev, leave } = await setup();
+      expect(await conversations.submitCommit(leave)).toMatchObject({ epoch: 2, deliveredCount: 1 });
+
+      expect(await conversations.submitCommit(leave)).toEqual({ conversationId: convId, epoch: 2, deliveredCount: 0 });
+      expect((await conversations.listConversationMembers(convId, aliceDev)).currentEpoch).toBe(2);
+      expect((await mailbox.fetchMailbox({ deviceId: aliceDev })).envelopes).toHaveLength(1);
+    });
+
+    it('applies a commit once when repeats arrive together', async () => {
+      const { convId, aliceDev, leave } = await setup();
+      const results = await Promise.all([leave, leave, leave].map((l) => conversations.submitCommit(l)));
+
+      expect(results.map((r) => r.epoch)).toEqual([2, 2, 2]);
+      expect((await conversations.listConversationMembers(convId, aliceDev)).currentEpoch).toBe(2);
+    });
+
+    it('refuses a commit that reuses the id with another digest, or with none', async () => {
+      const { leave } = await setup();
+      const update = { ...leave, removeDeviceIds: [] };
+      await conversations.submitCommit(update);
+
+      await expect(conversations.submitCommit({ ...update, requestDigest: randomBytes(32) })).rejects.toMatchObject({ code: 'EPOCH_CONFLICT' });
+      await expect(conversations.submitCommit({ ...update, requestDigest: undefined })).rejects.toMatchObject({ code: 'EPOCH_CONFLICT' });
+      await expect(conversations.submitCommit({ ...update, callerService: 'edge' })).rejects.toMatchObject({ code: 'USE_GROUPS_API' });
+    });
+
+    it('finds an accepted commit only for the same conversation, sender, id and digest', async () => {
+      const { alice, aliceDev, key, leave } = await setup();
+      expect(await conversations.findAcceptedCommit(key)).toBeUndefined();
+      await conversations.submitCommit(leave);
+
+      expect(await conversations.findAcceptedCommit(key)).toEqual({
+        epoch: 2,
+        members: [{ accountId: alice, deviceId: aliceDev }],
+        joinedLaterDeviceIds: [],
+      });
+      for (const other of [
+        { conversationId: randomUUID() },
+        { senderDeviceId: aliceDev },
+        { envelopeId: randomUUID() },
+        { requestDigest: randomBytes(32) },
+      ]) {
+        expect(await conversations.findAcceptedCommit({ ...key, ...other })).toBeUndefined();
+      }
+    });
+
+    it('names the devices that joined after the commit', async () => {
+      const { convId, aliceDev, bob, bobDev, key, leave } = await setup();
+      await conversations.submitCommit(leave);
+      clockMs += 1000;
+      await conversations.submitCommit({
+        ...leave,
+        senderDeviceId: aliceDev,
+        expectedEpoch: 2,
+        envelopeId: randomUUID(),
+        addMembers: [{ accountId: bob, deviceId: bobDev }],
+        removeDeviceIds: [],
+      });
+
+      expect((await conversations.listConversationMembers(convId, aliceDev)).currentEpoch).toBe(3);
+      expect(await conversations.findAcceptedCommit(key)).toMatchObject({ epoch: 2, joinedLaterDeviceIds: [bobDev] });
+    });
+
+    it('does not remember a refused commit', async () => {
+      const { key, leave } = await setup();
+      await expect(conversations.submitCommit({ ...leave, expectedEpoch: 7 })).rejects.toMatchObject({ code: 'EPOCH_CONFLICT' });
+      expect(await conversations.findAcceptedCommit(key)).toBeUndefined();
+    });
+
+    it('forgets accepted commits after 30 days', async () => {
+      const { key, leave } = await setup();
+      await conversations.submitCommit(leave);
+      expect((await cleanup.purgeExpired()).commitsDeleted).toBe(0);
+      clockMs += MAILBOX_TTL_MS + 1000;
+
+      expect((await cleanup.purgeExpired()).commitsDeleted).toBe(1);
+      expect(await conversations.findAcceptedCommit(key)).toBeUndefined();
+    });
+  });
 });

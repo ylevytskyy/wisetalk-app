@@ -13,11 +13,12 @@ export interface TtlCleanupDeps {
 export interface PurgeResult {
   mailboxDeleted: number;
   dedupDeleted: number;
+  commitsDeleted: number;
 }
 
 const DEFAULT_BATCH_SIZE = 5_000;
 
-/** Periodically purges Mailbox and replay-guard rows whose 30-day TTL has elapsed. */
+/** Periodically purges Mailbox, replay-guard and accepted-commit rows whose 30-day TTL has elapsed. */
 export class TtlCleanupService implements OnModuleInit, OnApplicationShutdown {
   private readonly pool: Pool;
   private readonly intervalMs: number;
@@ -61,7 +62,7 @@ export class TtlCleanupService implements OnModuleInit, OnApplicationShutdown {
 
   async purgeExpired(at?: Date): Promise<PurgeResult> {
     const cutoff = at ?? new Date(this.now());
-    const [mailboxDeleted, dedupDeleted] = await Promise.all([
+    const [mailboxDeleted, dedupDeleted, commitsDeleted] = await Promise.all([
       this.deleteInBatches(
         `DELETE FROM messaging.mailbox
          WHERE seq IN (SELECT seq FROM messaging.mailbox WHERE expires_at <= $1 LIMIT $2)`,
@@ -74,7 +75,15 @@ export class TtlCleanupService implements OnModuleInit, OnApplicationShutdown {
          )`,
         cutoff,
       ),
+      this.deleteInBatches(
+        `DELETE FROM messaging.accepted_commits
+         WHERE (conversation_id, sender_device_id, envelope_id) IN (
+           SELECT conversation_id, sender_device_id, envelope_id
+           FROM messaging.accepted_commits WHERE expires_at <= $1 LIMIT $2
+         )`,
+        cutoff,
+      ),
     ]);
-    return { mailboxDeleted, dedupDeleted };
+    return { mailboxDeleted, dedupDeleted, commitsDeleted };
   }
 }

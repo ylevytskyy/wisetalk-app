@@ -84,12 +84,20 @@ export const invites = serviceSchema.table(
   (t) => [index('invites_conv_active_idx').on(t.conversationId).where(sql`revoked_at is null`)],
 );
 
-/** Commit idempotency keyed by envelope_id to prevent split-brain retries across svc-messaging. */
-export const commitIdempotency = serviceSchema.table('commit_idempotency', {
-  envelopeId: text('envelope_id').primaryKey(),
-  conversationId: text('conversation_id')
-    .notNull()
-    .references(() => groups.conversationId, { onDelete: 'cascade' }),
-  resultEpoch: bigint('result_epoch', { mode: 'number' }).notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+/**
+ * Recorded commits, to prevent split-brain retries across svc-messaging. The digest of the whole request is part
+ * of the key, because every member of a group sees the envelope ids of its commits and could use one again.
+ */
+export const commitIdempotency = serviceSchema.table(
+  'commit_idempotency',
+  {
+    envelopeId: text('envelope_id').notNull(),
+    requestDigest: bytea('request_digest').notNull().default(sql`''`),
+    conversationId: text('conversation_id')
+      .notNull()
+      .references(() => groups.conversationId, { onDelete: 'cascade' }),
+    resultEpoch: bigint('result_epoch', { mode: 'number' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ name: 'commit_idempotency_pk', columns: [t.envelopeId, t.requestDigest] })],
+);

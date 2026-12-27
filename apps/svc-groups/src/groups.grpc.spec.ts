@@ -13,6 +13,7 @@ import {
   type CreateConversationRequest,
   type GetDeviceKeyRequest,
   type ListAccountDevicesRequest,
+  type FindAcceptedCommitRequest,
   type ListConversationMembersRequest,
   type SubmitCommitRequest,
 } from '@wisetalk/contracts-proto';
@@ -87,6 +88,11 @@ describe('GroupsService over gRPC', () => {
 
     const convState = new Map<string, { epoch: number; members: Map<string, string> }>();
     const seenCallerServices: string[] = [];
+    let changedLater: { members: Array<{ accountId: string; deviceId: string }>; joinedLaterDeviceIds: string[] } = {
+      members: [],
+      joinedLaterDeviceIds: [],
+    };
+    const acceptedCommits = new Map<string, { epoch: number; digest: Buffer }>();
 
     messagingHost = new GrpcServerHost({ address: '127.0.0.1:0', internalAuthAudience: 'svc-messaging' });
     messagingHost.addService(MessagingServiceService, {
@@ -105,7 +111,14 @@ describe('GroupsService over gRPC', () => {
         conv.epoch += 1;
         for (const m of req.addMembers) conv.members.set(m.deviceId, m.accountId);
         for (const d of req.removeDeviceIds) conv.members.delete(d);
+        acceptedCommits.set(req.envelopeId, { epoch: conv.epoch, digest: Buffer.from(req.requestDigest!) });
         return { conversationId: req.conversationId, epoch: conv.epoch, deliveredCount: conv.members.size };
+      }),
+      findAcceptedCommit: unary(async (req: FindAcceptedCommitRequest) => {
+        const known = acceptedCommits.get(req.envelopeId);
+        return known === undefined || !known.digest.equals(Buffer.from(req.requestDigest))
+          ? { accepted: false, epoch: 0, members: [], joinedLaterDeviceIds: [] }
+          : { accepted: true, epoch: known.epoch, ...changedLater };
       }),
       listConversationMembers: unary(async (req: ListConversationMembersRequest) => {
         const conv = convState.get(req.conversationId);
@@ -270,7 +283,7 @@ describe('GroupsService over gRPC', () => {
     expect(revoked.revokedAtMs).toBeGreaterThan(0);
 
     // 12. RemoveMember (Dave) & 13. LeaveGroup (Alice)
-    const removed = await callUnary((cb) =>
+    const removeDave = () => callUnary((cb) =>
       client!.removeMember(
         {
           conversationId: convId,
@@ -287,9 +300,32 @@ describe('GroupsService over gRPC', () => {
         cb,
       ),
     );
-    expect(removed.epoch).toBe(5);
+    expect((await removeDave()).epoch).toBe(5);
 
-    const left = await callUnary((cb) =>
+    // The same RemoveMember again, as if its groups-side record had failed. svc-messaging says that Dave came back
+    // since, so he stays; then that he did not, so he goes.
+    const forget = async (envelopeId: string) => {
+      const lost = await pg.admin.query('DELETE FROM groups.commit_idempotency WHERE envelope_id = $1', [envelopeId]);
+      expect(lost.rowCount).toBe(1);
+    };
+    const daveIsIn = async () => {
+      const { rows } = await pg.admin.query(
+        'SELECT 1 FROM groups.members WHERE conversation_id = $1 AND account_id = $2 AND removed_at IS NULL',
+        [convId, daveAcc],
+      );
+      return rows.length === 1;
+    };
+    await pg.admin.query('UPDATE groups.members SET removed_at = NULL WHERE conversation_id = $1 AND account_id = $2', [convId, daveAcc]);
+    await forget('env-rm-dave');
+    changedLater = { members: [{ accountId: daveAcc, deviceId: daveDev }], joinedLaterDeviceIds: [daveDev] };
+    expect((await removeDave()).epoch).toBe(5);
+    expect(await daveIsIn()).toBe(true);
+    await forget('env-rm-dave');
+    changedLater = { members: [], joinedLaterDeviceIds: [] };
+    expect((await removeDave()).epoch).toBe(5);
+    expect(await daveIsIn()).toBe(false);
+
+    const leave = () => callUnary((cb) =>
       client!.leaveGroup(
         {
           conversationId: convId,
@@ -305,7 +341,11 @@ describe('GroupsService over gRPC', () => {
         cb,
       ),
     );
-    expect(left.epoch).toBe(6);
+    expect((await leave()).epoch).toBe(6);
+
+    // 14. The same LeaveGroup again: Alice is no member any more, and is still answered.
+    await forget('env-leave-alice');
+    expect((await leave()).epoch).toBe(6);
     expect(seenCallerServices.every((s) => s === 'svc-groups')).toBe(true);
   });
 });

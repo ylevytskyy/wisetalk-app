@@ -79,6 +79,8 @@ export {
   envelopeKindToJSON,
   FetchMailboxRequest,
   FetchMailboxResponse,
+  FindAcceptedCommitRequest,
+  FindAcceptedCommitResponse,
   ListConversationMembersRequest,
   ListConversationMembersResponse,
   ListConversationPeersRequest,

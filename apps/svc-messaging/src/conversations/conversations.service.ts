@@ -1,4 +1,4 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import {
   assertNonEmptyId,
   assertPayload,
@@ -7,7 +7,7 @@ import {
   MessagingError,
   type ConversationKindString,
 } from '../messaging.errors';
-import type { DeliveredNotification, EnqueueItem, MailboxService } from '../mailbox/mailbox.service';
+import { MAILBOX_TTL_MS, type DeliveredNotification, type EnqueueItem, type MailboxService } from '../mailbox/mailbox.service';
 
 export interface ConversationsServiceDeps {
   pool: Pool;
@@ -49,6 +49,41 @@ export interface SubmitCommitInput {
   removeDeviceIds: string[];
   /** Internal caller service identity; `'svc-groups'` is required for `kind = 'group'` commits. */
   callerService?: string;
+  /** SHA-256 of the request as the caller authorised it. When set, a repeat gets the first result. */
+  requestDigest?: Buffer;
+}
+
+export interface AcceptedCommitKey {
+  conversationId: string;
+  senderDeviceId: string;
+  envelopeId: string;
+  requestDigest: Buffer;
+}
+
+export interface AcceptedCommitResult {
+  epoch: number;
+  /** Member Devices now, which may differ from those right after the commit. */
+  members: MemberInput[];
+  /** Those of `members` that joined after the commit. */
+  joinedLaterDeviceIds: string[];
+}
+
+function assertDigest(digest: Buffer): void {
+  if (digest.length !== 32) throw new MessagingError('INVALID_REQUEST');
+}
+
+async function selectAcceptedCommit(
+  queryable: Pick<PoolClient, 'query'>,
+  key: AcceptedCommitKey,
+): Promise<{ epoch: number; createdAt: Date } | undefined> {
+  const { rows } = await queryable.query<{ result_epoch: string; created_at: Date }>(
+    `SELECT result_epoch, created_at
+     FROM messaging.accepted_commits
+     WHERE conversation_id = $1 AND sender_device_id = $2 AND envelope_id = $3 AND request_digest = $4`,
+    [key.conversationId, key.senderDeviceId, key.envelopeId, key.requestDigest],
+  );
+  const row = rows[0];
+  return row === undefined ? undefined : { epoch: Number(row.result_epoch), createdAt: row.created_at };
 }
 
 export interface PeerDeviceResult {
@@ -152,6 +187,7 @@ export class ConversationsService {
    * Serializes MLS Commits per Conversation using `SELECT ... FOR UPDATE` on `(conversation_id, expected_epoch)`.
    * Stale `expectedEpoch` throws `EPOCH_CONFLICT` without mutating epoch or writing Mailbox rows.
    * For `kind = 'group'` Conversations, rejects non-`svc-groups` callers with `USE_GROUPS_API`.
+   * A repeat of an accepted commit with the same `requestDigest` gets the first result again.
    */
   async submitCommit(input: SubmitCommitInput): Promise<{ conversationId: string; epoch: number; deliveredCount: number }> {
     assertNonEmptyId(input.conversationId);
@@ -173,6 +209,8 @@ export class ConversationsService {
       assertNonEmptyId(m.accountId);
     }
     for (const r of input.removeDeviceIds) assertNonEmptyId(r);
+    const { requestDigest } = input;
+    if (requestDigest !== undefined) assertDigest(requestDigest);
     for (const w of input.welcomes) {
       assertNonEmptyId(w.envelopeId);
       assertNonEmptyId(w.recipientDeviceId);
@@ -194,6 +232,15 @@ export class ConversationsService {
       const convKind = conv.rows[0]!.kind;
       if (convKind === 'group' && input.callerService !== 'svc-groups') {
         throw new MessagingError('USE_GROUPS_API');
+      }
+
+      // Before the membership check: the commit may have removed its own sender.
+      if (requestDigest !== undefined) {
+        const accepted = await selectAcceptedCommit(client, { ...input, requestDigest });
+        if (accepted !== undefined) {
+          await client.query('COMMIT');
+          return { conversationId: input.conversationId, epoch: accepted.epoch, deliveredCount: 0 };
+        }
       }
 
       const existingMembersRes = await client.query<{ device_id: string }>(
@@ -265,6 +312,23 @@ export class ConversationsService {
       }
 
       notifications = await this.mailbox.enqueueInTx(client, items, now);
+      if (requestDigest !== undefined) {
+        await client.query(
+          `INSERT INTO messaging.accepted_commits
+             (conversation_id, sender_device_id, envelope_id, request_digest, result_epoch, created_at, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (conversation_id, sender_device_id, envelope_id) DO NOTHING`,
+          [
+            input.conversationId,
+            input.senderDeviceId,
+            input.envelopeId,
+            requestDigest,
+            nextEpoch,
+            now,
+            new Date(now.getTime() + MAILBOX_TTL_MS),
+          ],
+        );
+      }
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -275,6 +339,28 @@ export class ConversationsService {
 
     await this.mailbox.publishNotifications(notifications);
     return { conversationId: input.conversationId, epoch: nextEpoch, deliveredCount: notifications.length };
+  }
+
+  /** Finds a commit accepted for exactly this request, with the members the Conversation has now. */
+  async findAcceptedCommit(key: AcceptedCommitKey): Promise<AcceptedCommitResult | undefined> {
+    assertNonEmptyId(key.conversationId);
+    assertNonEmptyId(key.senderDeviceId);
+    assertNonEmptyId(key.envelopeId);
+    assertDigest(key.requestDigest);
+    const accepted = await selectAcceptedCommit(this.pool, key);
+    if (accepted === undefined) return undefined;
+    const { rows } = await this.pool.query<{ device_id: string; account_id: string; joined_at: Date }>(
+      `SELECT device_id, account_id, joined_at
+       FROM messaging.conversation_members
+       WHERE conversation_id = $1
+       ORDER BY account_id ASC, device_id ASC`,
+      [key.conversationId],
+    );
+    return {
+      epoch: accepted.epoch,
+      members: rows.map((r) => ({ deviceId: r.device_id, accountId: r.account_id })),
+      joinedLaterDeviceIds: rows.filter((r) => r.joined_at > accepted.createdAt).map((r) => r.device_id),
+    };
   }
 
   /** Returns peer Accounts and Devices sharing at least one Conversation with `accountId` (for `realtime` presence authorization). */

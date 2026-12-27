@@ -148,13 +148,37 @@ export interface SubmitCommitRequest {
    * Internal caller authority (e.g. "svc-groups"). Non-svc-groups callers are rejected
    * on kind = 'group' conversations with PERMISSION_DENIED (USE_GROUPS_API).
    */
-  callerService?: string | undefined;
+  callerService?:
+    | string
+    | undefined;
+  /**
+   * SHA-256 of the whole request as the caller authorised it. Opaque here; when omitted, the
+   * commit is not remembered.
+   */
+  requestDigest?: Buffer | undefined;
 }
 
 export interface SubmitCommitResponse {
   conversationId: string;
   epoch: number;
   deliveredCount: number;
+}
+
+export interface FindAcceptedCommitRequest {
+  conversationId: string;
+  senderDeviceId: string;
+  envelopeId: string;
+  requestDigest: Buffer;
+}
+
+export interface FindAcceptedCommitResponse {
+  accepted: boolean;
+  /** The rest is set only when accepted. */
+  epoch: number;
+  /** Member devices now, which may differ from those right after the commit. */
+  members: ConversationMember[];
+  /** Those of the members that joined after the commit. */
+  joinedLaterDeviceIds: string[];
 }
 
 export interface SendEnvelopeRequest {
@@ -733,6 +757,7 @@ function createBaseSubmitCommitRequest(): SubmitCommitRequest {
     addMembers: [],
     removeDeviceIds: [],
     callerService: undefined,
+    requestDigest: undefined,
   };
 }
 
@@ -764,6 +789,9 @@ export const SubmitCommitRequest: MessageFns<SubmitCommitRequest> = {
     }
     if (message.callerService !== undefined) {
       writer.uint32(74).string(message.callerService);
+    }
+    if (message.requestDigest !== undefined) {
+      writer.uint32(82).bytes(message.requestDigest);
     }
     return writer;
   },
@@ -853,6 +881,14 @@ export const SubmitCommitRequest: MessageFns<SubmitCommitRequest> = {
             message.callerService = reader.string();
             continue;
           }
+          case 10: {
+            if (tag !== 82) {
+              break;
+            }
+
+            message.requestDigest = Buffer.from(reader.bytes());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -910,6 +946,11 @@ export const SubmitCommitRequest: MessageFns<SubmitCommitRequest> = {
         : isSet(object.caller_service)
         ? globalThis.String(object.caller_service)
         : undefined,
+      requestDigest: isSet(object.requestDigest)
+        ? Buffer.from(bytesFromBase64(object.requestDigest))
+        : isSet(object.request_digest)
+        ? Buffer.from(bytesFromBase64(object.request_digest))
+        : undefined,
     };
   },
 
@@ -942,6 +983,9 @@ export const SubmitCommitRequest: MessageFns<SubmitCommitRequest> = {
     if (message.callerService !== undefined) {
       obj.callerService = message.callerService;
     }
+    if (message.requestDigest !== undefined) {
+      obj.requestDigest = base64FromBytes(message.requestDigest);
+    }
     return obj;
   },
 
@@ -959,6 +1003,7 @@ export const SubmitCommitRequest: MessageFns<SubmitCommitRequest> = {
     message.addMembers = object.addMembers?.map((e) => ConversationMember.fromPartial(e)) || [];
     message.removeDeviceIds = object.removeDeviceIds?.map((e) => e) || [];
     message.callerService = object.callerService ?? undefined;
+    message.requestDigest = object.requestDigest ?? undefined;
     return message;
   },
 };
@@ -1068,6 +1113,262 @@ export const SubmitCommitResponse: MessageFns<SubmitCommitResponse> = {
     message.conversationId = object.conversationId ?? "";
     message.epoch = object.epoch ?? 0;
     message.deliveredCount = object.deliveredCount ?? 0;
+    return message;
+  },
+};
+
+function createBaseFindAcceptedCommitRequest(): FindAcceptedCommitRequest {
+  return { conversationId: "", senderDeviceId: "", envelopeId: "", requestDigest: Buffer.alloc(0) };
+}
+
+export const FindAcceptedCommitRequest: MessageFns<FindAcceptedCommitRequest> = {
+  encode(message: FindAcceptedCommitRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.conversationId !== "") {
+      writer.uint32(10).string(message.conversationId);
+    }
+    if (message.senderDeviceId !== "") {
+      writer.uint32(18).string(message.senderDeviceId);
+    }
+    if (message.envelopeId !== "") {
+      writer.uint32(26).string(message.envelopeId);
+    }
+    if (message.requestDigest.length !== 0) {
+      writer.uint32(34).bytes(message.requestDigest);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): FindAcceptedCommitRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseFindAcceptedCommitRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.conversationId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.senderDeviceId = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.envelopeId = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.requestDigest = Buffer.from(reader.bytes());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): FindAcceptedCommitRequest {
+    return {
+      conversationId: isSet(object.conversationId)
+        ? globalThis.String(object.conversationId)
+        : isSet(object.conversation_id)
+        ? globalThis.String(object.conversation_id)
+        : "",
+      senderDeviceId: isSet(object.senderDeviceId)
+        ? globalThis.String(object.senderDeviceId)
+        : isSet(object.sender_device_id)
+        ? globalThis.String(object.sender_device_id)
+        : "",
+      envelopeId: isSet(object.envelopeId)
+        ? globalThis.String(object.envelopeId)
+        : isSet(object.envelope_id)
+        ? globalThis.String(object.envelope_id)
+        : "",
+      requestDigest: isSet(object.requestDigest)
+        ? Buffer.from(bytesFromBase64(object.requestDigest))
+        : isSet(object.request_digest)
+        ? Buffer.from(bytesFromBase64(object.request_digest))
+        : Buffer.alloc(0),
+    };
+  },
+
+  toJSON(message: FindAcceptedCommitRequest): unknown {
+    const obj: any = {};
+    if (message.conversationId !== "") {
+      obj.conversationId = message.conversationId;
+    }
+    if (message.senderDeviceId !== "") {
+      obj.senderDeviceId = message.senderDeviceId;
+    }
+    if (message.envelopeId !== "") {
+      obj.envelopeId = message.envelopeId;
+    }
+    if (message.requestDigest.length !== 0) {
+      obj.requestDigest = base64FromBytes(message.requestDigest);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<FindAcceptedCommitRequest>, I>>(base?: I): FindAcceptedCommitRequest {
+    return FindAcceptedCommitRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<FindAcceptedCommitRequest>, I>>(object: I): FindAcceptedCommitRequest {
+    const message = createBaseFindAcceptedCommitRequest();
+    message.conversationId = object.conversationId ?? "";
+    message.senderDeviceId = object.senderDeviceId ?? "";
+    message.envelopeId = object.envelopeId ?? "";
+    message.requestDigest = object.requestDigest ?? Buffer.alloc(0);
+    return message;
+  },
+};
+
+function createBaseFindAcceptedCommitResponse(): FindAcceptedCommitResponse {
+  return { accepted: false, epoch: 0, members: [], joinedLaterDeviceIds: [] };
+}
+
+export const FindAcceptedCommitResponse: MessageFns<FindAcceptedCommitResponse> = {
+  encode(message: FindAcceptedCommitResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.accepted !== false) {
+      writer.uint32(8).bool(message.accepted);
+    }
+    if (message.epoch !== 0) {
+      writer.uint32(16).uint64(message.epoch);
+    }
+    for (const v of message.members) {
+      ConversationMember.encode(v!, writer.uint32(26).fork()).join();
+    }
+    for (const v of message.joinedLaterDeviceIds) {
+      writer.uint32(34).string(v!);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): FindAcceptedCommitResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseFindAcceptedCommitResponse();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.accepted = reader.bool();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.epoch = longToNumber(reader.uint64());
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.members.push(ConversationMember.decode(reader, reader.uint32()));
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.joinedLaterDeviceIds.push(reader.string());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): FindAcceptedCommitResponse {
+    return {
+      accepted: isSet(object.accepted) ? globalThis.Boolean(object.accepted) : false,
+      epoch: isSet(object.epoch) ? globalThis.Number(object.epoch) : 0,
+      members: globalThis.Array.isArray(object?.members)
+        ? object.members.map((e: any) => ConversationMember.fromJSON(e))
+        : [],
+      joinedLaterDeviceIds: globalThis.Array.isArray(object?.joinedLaterDeviceIds)
+        ? object.joinedLaterDeviceIds.map((e: any) => globalThis.String(e))
+        : globalThis.Array.isArray(object?.joined_later_device_ids)
+        ? object.joined_later_device_ids.map((e: any) => globalThis.String(e))
+        : [],
+    };
+  },
+
+  toJSON(message: FindAcceptedCommitResponse): unknown {
+    const obj: any = {};
+    if (message.accepted !== false) {
+      obj.accepted = message.accepted;
+    }
+    if (message.epoch !== 0) {
+      obj.epoch = Math.round(message.epoch);
+    }
+    if (message.members?.length) {
+      obj.members = message.members.map((e) => ConversationMember.toJSON(e));
+    }
+    if (message.joinedLaterDeviceIds?.length) {
+      obj.joinedLaterDeviceIds = message.joinedLaterDeviceIds;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<FindAcceptedCommitResponse>, I>>(base?: I): FindAcceptedCommitResponse {
+    return FindAcceptedCommitResponse.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<FindAcceptedCommitResponse>, I>>(object: I): FindAcceptedCommitResponse {
+    const message = createBaseFindAcceptedCommitResponse();
+    message.accepted = object.accepted ?? false;
+    message.epoch = object.epoch ?? 0;
+    message.members = object.members?.map((e) => ConversationMember.fromPartial(e)) || [];
+    message.joinedLaterDeviceIds = object.joinedLaterDeviceIds?.map((e) => e) || [];
     return message;
   },
 };
@@ -2582,6 +2883,8 @@ export const MessagingServiceService = {
    * SubmitCommit atomically checks expected_epoch (SELECT ... FOR UPDATE), increments epoch
    * on match (or returns EPOCH_CONFLICT on mismatch), applies optional membership changes,
    * and fans out the Commit envelope and any Welcome envelopes to member devices.
+   * A commit accepted with a request_digest is remembered for 30 days: a repeat from the same
+   * sender with the same envelope_id and request_digest gets the first result again.
    */
   submitCommit: {
     path: "/wisetalk.messaging.v1.MessagingService/SubmitCommit" as const,
@@ -2592,6 +2895,21 @@ export const MessagingServiceService = {
     responseSerialize: (value: SubmitCommitResponse): Buffer =>
       Buffer.from(SubmitCommitResponse.encode(value).finish()),
     responseDeserialize: (value: Buffer): SubmitCommitResponse => SubmitCommitResponse.decode(value),
+  },
+  /**
+   * FindAcceptedCommit tells svc-groups whether this exact request was already accepted, so it
+   * can finish its own record. The conversation, sender, envelope_id and request_digest must match.
+   */
+  findAcceptedCommit: {
+    path: "/wisetalk.messaging.v1.MessagingService/FindAcceptedCommit" as const,
+    requestStream: false as const,
+    responseStream: false as const,
+    requestSerialize: (value: FindAcceptedCommitRequest): Buffer =>
+      Buffer.from(FindAcceptedCommitRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer): FindAcceptedCommitRequest => FindAcceptedCommitRequest.decode(value),
+    responseSerialize: (value: FindAcceptedCommitResponse): Buffer =>
+      Buffer.from(FindAcceptedCommitResponse.encode(value).finish()),
+    responseDeserialize: (value: Buffer): FindAcceptedCommitResponse => FindAcceptedCommitResponse.decode(value),
   },
   /**
    * SendEnvelope verifies sender_device_id membership, enforces per-Device replay protection
@@ -2686,8 +3004,15 @@ export interface MessagingServiceServer extends UntypedServiceImplementation {
    * SubmitCommit atomically checks expected_epoch (SELECT ... FOR UPDATE), increments epoch
    * on match (or returns EPOCH_CONFLICT on mismatch), applies optional membership changes,
    * and fans out the Commit envelope and any Welcome envelopes to member devices.
+   * A commit accepted with a request_digest is remembered for 30 days: a repeat from the same
+   * sender with the same envelope_id and request_digest gets the first result again.
    */
   submitCommit: handleUnaryCall<SubmitCommitRequest, SubmitCommitResponse>;
+  /**
+   * FindAcceptedCommit tells svc-groups whether this exact request was already accepted, so it
+   * can finish its own record. The conversation, sender, envelope_id and request_digest must match.
+   */
+  findAcceptedCommit: handleUnaryCall<FindAcceptedCommitRequest, FindAcceptedCommitResponse>;
   /**
    * SendEnvelope verifies sender_device_id membership, enforces per-Device replay protection
    * and the 10,000-row per-Device Mailbox cap (MAILBOX_FULL), persists Mailbox rows with a
@@ -2737,6 +3062,8 @@ export interface MessagingServiceClient extends Client {
    * SubmitCommit atomically checks expected_epoch (SELECT ... FOR UPDATE), increments epoch
    * on match (or returns EPOCH_CONFLICT on mismatch), applies optional membership changes,
    * and fans out the Commit envelope and any Welcome envelopes to member devices.
+   * A commit accepted with a request_digest is remembered for 30 days: a repeat from the same
+   * sender with the same envelope_id and request_digest gets the first result again.
    */
   submitCommit(
     request: SubmitCommitRequest,
@@ -2752,6 +3079,25 @@ export interface MessagingServiceClient extends Client {
     metadata: Metadata,
     options: Partial<CallOptions>,
     callback: (error: ServiceError | null, response: SubmitCommitResponse) => void,
+  ): ClientUnaryCall;
+  /**
+   * FindAcceptedCommit tells svc-groups whether this exact request was already accepted, so it
+   * can finish its own record. The conversation, sender, envelope_id and request_digest must match.
+   */
+  findAcceptedCommit(
+    request: FindAcceptedCommitRequest,
+    callback: (error: ServiceError | null, response: FindAcceptedCommitResponse) => void,
+  ): ClientUnaryCall;
+  findAcceptedCommit(
+    request: FindAcceptedCommitRequest,
+    metadata: Metadata,
+    callback: (error: ServiceError | null, response: FindAcceptedCommitResponse) => void,
+  ): ClientUnaryCall;
+  findAcceptedCommit(
+    request: FindAcceptedCommitRequest,
+    metadata: Metadata,
+    options: Partial<CallOptions>,
+    callback: (error: ServiceError | null, response: FindAcceptedCommitResponse) => void,
   ): ClientUnaryCall;
   /**
    * SendEnvelope verifies sender_device_id membership, enforces per-Device replay protection

@@ -106,3 +106,26 @@ export const envelopeDedup = serviceSchema.table(
     index('envelope_dedup_expires_at_idx').on(t.expiresAt),
   ],
 );
+
+/**
+ * Accepted commits, so that a repeated request gets its first result. `request_digest` is opaque and
+ * comes from the caller; no payload is kept. Cleaned up after 30 days.
+ */
+export const acceptedCommits = serviceSchema.table(
+  'accepted_commits',
+  {
+    conversationId: text('conversation_id')
+      .notNull()
+      .references(() => conversations.conversationId, { onDelete: 'cascade' }),
+    senderDeviceId: text('sender_device_id').notNull(),
+    envelopeId: text('envelope_id').notNull(),
+    requestDigest: bytea('request_digest').notNull(),
+    resultEpoch: bigint('result_epoch', { mode: 'number' }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    primaryKey({ name: 'accepted_commits_pk', columns: [t.conversationId, t.senderDeviceId, t.envelopeId] }),
+    index('accepted_commits_expires_at_idx').on(t.expiresAt),
+  ],
+);
