@@ -279,8 +279,13 @@ export class GroupsEngine {
   private readonly now: () => number;
   private readonly generateId: () => string;
   private readonly sleep: (ms: number) => Promise<void>;
-  /** The last Commit of each group; the next one waits for it, because MLS keeps only one pending Commit. */
-  private readonly commitQueues = new Map<string, Promise<void>>();
+  /**
+   * The last Commit of each group; the next one waits for it, because MLS keeps only one pending Commit. `waiting`
+   * resolves when that Commit, or one before it, has to be sent again.
+   */
+  private readonly commitQueues = new Map<string, { settled: Promise<void>; waiting: Promise<void> }>();
+  /** Resolves the `waiting` of the Commit that each group is sending now. */
+  private readonly signalWaiting = new Map<string, () => void>();
   /** Groups whose last Commit was sent more than once: what came after it may have reached the Mailbox too early to open. */
   private readonly repeatedCommits = new Set<string>();
   private stopped = false;
@@ -514,7 +519,7 @@ export class GroupsEngine {
     for (const conv of groups) {
       const groupIdBytes = hexToBytes(conv.conversationId);
       try {
-        await this.withEpochConflictRetry(conv.conversationId, async () => {
+        const change = this.withEpochConflictRetry(conv.conversationId, async () => {
           const token = await this.getAccessToken();
           let claimed: { package: Uint8Array };
           try {
@@ -543,9 +548,8 @@ export class GroupsEngine {
           await this.persistMlsState();
           await this.onMlsEpochAdvanced?.({ conversationId: conv.conversationId, newEpoch: merged.epoch, isRemoval: false });
         });
+        await this.withoutRepeats(conv.conversationId, change);
       } catch (err) {
-        if (err instanceof CommitUnconfirmedError) return;
-        await this.crypto.clearPendingCommit(groupIdBytes).catch(() => undefined);
         if ((err as { retryableKeyPackage?: boolean })?.retryableKeyPackage === true) {
           throw err;
         }
@@ -564,7 +568,7 @@ export class GroupsEngine {
     for (const conv of groups) {
       const groupIdBytes = hexToBytes(conv.conversationId);
       try {
-        await this.withEpochConflictRetry(conv.conversationId, async () => {
+        const change = this.withEpochConflictRetry(conv.conversationId, async () => {
           const members = await this.crypto.listGroupMembers(groupIdBytes);
           const leaf = members.find((m) => bytesToHex(m.identityPublicKey) === targetHex);
           if (!leaf) return;
@@ -585,9 +589,9 @@ export class GroupsEngine {
           await this.persistMlsState();
           await this.onMlsEpochAdvanced?.({ conversationId: conv.conversationId, newEpoch: merged.epoch, isRemoval: true });
         });
-      } catch (err) {
-        if (err instanceof CommitUnconfirmedError) return;
-        await this.crypto.clearPendingCommit(groupIdBytes).catch(() => undefined);
+        await this.withoutRepeats(conv.conversationId, change);
+      } catch {
+        // One group that refuses the change must not keep the device in the others.
       }
     }
   }
@@ -1088,7 +1092,7 @@ export class GroupsEngine {
    * Sends a staged Commit until the server answers. A lost answer does not tell whether the Commit was taken, and the
    * server never sends a device its own Commit: dropping one that was taken would leave this device on the old epoch
    * for good. The server answers a repeat of the same `envelopeId` with its first result, so repeating is safe.
-   * Resolves once the Commit is taken, rejects once it is known not to be.
+   * Resolves once the server confirms the Commit, rejects once it refuses it for good or has clearly not taken it.
    */
   private async submitCommit<T extends object>(
     firstToken: string,
@@ -1116,12 +1120,17 @@ export class GroupsEngine {
         if (refusals >= MAX_REFUSED_REPEATS) throw failure;
       } else {
         refusals = 0;
-        const serverFails = failure instanceof GroupsApiError && failure.status >= 500;
-        if (serverFails && attempt >= REPEATS_BEFORE_EPOCH_CHECK && (await this.isStillAtEpoch(readEpoch, expectedEpoch))) {
+        const answeredWithFailure =
+          failure instanceof GroupsApiError &&
+          failure.status !== 0 &&
+          failure.code !== 'UNAUTHENTICATED' &&
+          failure.code !== 'RATE_LIMITED';
+        if (answeredWithFailure && attempt >= REPEATS_BEFORE_EPOCH_CHECK && (await this.isStillAtEpoch(readEpoch, expectedEpoch))) {
           throw failure;
         }
       }
       if (this.stopped) throw new CommitUnconfirmedError();
+      this.signalWaiting.get(conversationId)?.();
       await this.sleep(LOST_ANSWER_RETRY_DELAYS_MS[Math.min(attempt, LOST_ANSWER_RETRY_DELAYS_MS.length - 1)]!);
       if (this.stopped) throw new CommitUnconfirmedError();
     }
@@ -1146,15 +1155,37 @@ export class GroupsEngine {
     conversationId: string,
     attemptFn: () => Promise<void>,
   ): Promise<void> {
-    const previous = this.commitQueues.get(conversationId) ?? Promise.resolve();
-    const run = previous.then(() => this.runCommitAttempts(conversationId, attemptFn));
-    const settled = run.catch(() => undefined);
-    this.commitQueues.set(conversationId, settled);
+    const previous = this.commitQueues.get(conversationId);
+    let signal: () => void = () => undefined;
+    const ownWaiting = new Promise<void>((resolve) => {
+      signal = resolve;
+    });
+    const run = (previous?.settled ?? Promise.resolve()).then(() => {
+      this.signalWaiting.set(conversationId, signal);
+      return this.runCommitAttempts(conversationId, attemptFn);
+    });
+    const entry = {
+      settled: run.catch(() => undefined),
+      waiting: previous === undefined ? ownWaiting : Promise.race([ownWaiting, previous.waiting]),
+    };
+    this.commitQueues.set(conversationId, entry);
     try {
       await run;
     } finally {
-      if (this.commitQueues.get(conversationId) === settled) this.commitQueues.delete(conversationId);
+      if (this.commitQueues.get(conversationId) === entry) {
+        this.commitQueues.delete(conversationId);
+        this.signalWaiting.delete(conversationId);
+      }
     }
+  }
+
+  /**
+   * Awaits a change of the group, but not the repeats of an unanswered one: those go on in the background. Revoking an
+   * own device and the changes of the other groups must not depend on one group that does not answer.
+   */
+  private async withoutRepeats(conversationId: string, change: Promise<void>): Promise<void> {
+    const waiting = this.commitQueues.get(conversationId)?.waiting;
+    await (waiting === undefined ? change : Promise.race([change, waiting]));
   }
 
   private async runCommitAttempts(
