@@ -228,6 +228,7 @@ export default function AppLayout() {
       activeDevices?.stopRealtimeListeners();
       activeSystemCalls?.dispose();
       activeCall?.dispose();
+      activeGroups?.stop();
       activeChat?.stop();
       setLiveEngines(undefined);
     };
