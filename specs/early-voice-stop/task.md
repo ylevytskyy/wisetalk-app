@@ -1,6 +1,6 @@
 # Task: early-voice-stop
 
-Status: open
+Status: done
 Template: full
 Lane: bug
 Modules: none
@@ -39,7 +39,7 @@ Pressing Stop always ends a voice recording, also when the recorder has not star
 |---|---|---|---|---|
 | D1 | The recorder tests, with the early stop and the redraw, pass | `cd libs/features/chat && pnpm exec jest src/ui/media-ui.test.tsx` | exit 0 | E2 |
 | D2 | All chat tests, lint and types pass | `pnpm nx run-many -t test lint typecheck -p features-chat --skip-nx-cache` | exit 0 | E3 |
-| D3 | All CI jobs on the pull request pass | `gh pr checks fix/early-voice-stop -R ylevytskyy/wisetalk-app` | exit 0 | O2 |
+| D3 | All CI jobs on the pull request pass | `gh pr checks fix/early-voice-stop -R ylevytskyy/wisetalk-app` | exit 0 | E6 |
 
 ## Checklists
 ### Before the first edit
@@ -55,10 +55,10 @@ Pressing Stop always ends a voice recording, also when the recorder has not star
 ### Verify
 - [x] Security report lines recorded
 - [x] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row
+- [x] Refute pass walked this file row by row
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
@@ -68,15 +68,16 @@ Pressing Stop always ends a voice recording, also when the recorder has not star
 | E3 | `pnpm nx run-many -t test lint typecheck -p features-chat --skip-nx-cache` | EXEC | VERIFIED | `evidence/d2.log` | tests and lint; the project has no typecheck target, so types are E4 |
 | E4 | `cd libs/features/chat && pnpm exec tsc --noEmit -p tsconfig.lib.json` | EXEC | VERIFIED | `evidence/types.log` | no type errors in the library code; the changed test file has none either |
 | E5 | `security-check.sh --base origin/main` | EXEC | PASS | none | secrets PASS, permissions PASS, dependencies and network SKIP (nothing changed there); by hand: environments and secrets PASS, access and data isolation SKIP (none touched) |
+| E6 | `gh pr checks fix/early-voice-stop -R ylevytskyy/wisetalk-app` | EXEC | VERIFIED | `evidence/d3.log` | all 8 jobs passed on `5d2bc4d`; only this file changed after it |
 
 ## Criteria changes
 None.
 
 ## Refute pass
-Refute pass: pending
+Refute pass: by independent · report: `evidence/refute.json` · the first pass found two tests that could not fail; both were strengthened, then approved
 
 ## Handoff note
 Not from a ticket.
 
 ## Open items and blockers
-- [ ] O2 CI on the pull request — needs: a finished run, from GitHub
+None.
