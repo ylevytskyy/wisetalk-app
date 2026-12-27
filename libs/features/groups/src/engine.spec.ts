@@ -728,4 +728,279 @@ describe('GroupsEngine', () => {
     expect(refreshed?.group?.avatarSha256Hex).toBeUndefined();
     expect(refreshed?.group?.avatarMimeType).toBeUndefined();
   });
+
+  describe('when the answer to a group change is lost', () => {
+    const lost = () => new GroupsApiError('NETWORK', 0);
+    type CommitMethod = 'addMembers' | 'removeMember' | 'leaveGroup' | 'addOwnDevice' | 'removeOwnDevice' | 'joinByInviteLink';
+
+    async function setupGroup() {
+      const ctx = setup();
+      const commitDone = async (_tok: string, cid: string, req: { expectedEpoch: number }) => ({
+        conversationId: cid,
+        epoch: req.expectedEpoch + 1,
+        deliveredCount: 1,
+      });
+      ctx.groupsApi.addOwnDevice = vi.fn(commitDone);
+      ctx.groupsApi.removeOwnDevice = vi.fn(commitDone);
+      const group = await ctx.engine.createGroup({
+        title: 'Trip',
+        members: [
+          { accountId: 'acc-bob', deviceIds: ['dev-bob'] },
+          { accountId: 'acc-charlie', deviceIds: ['dev-charlie'] },
+        ],
+      });
+      return { ...ctx, cid: group.conversationId };
+    }
+
+    /** Runs `before` with the number of the call; what it throws replaces the server's answer. */
+    function intercept(api: GroupsApi, method: CommitMethod, before: (call: number) => void) {
+      const requests: Array<{ envelopeId: string; commitPayload?: string }> = [];
+      const original = api[method] as (...args: unknown[]) => Promise<unknown>;
+      (api as unknown as Record<string, unknown>)[method] = vi.fn(async (...args: unknown[]) => {
+        requests.push(args[args.length - 1] as { envelopeId: string });
+        const answer = await original(...args);
+        before(requests.length);
+        return answer;
+      });
+      return requests;
+    }
+
+    type Ctx = Awaited<ReturnType<typeof setupGroup>>;
+    const operations: Array<[CommitMethod, (ctx: Ctx) => Promise<unknown>]> = [
+      ['addMembers', (ctx) => ctx.engine.addMembers(ctx.cid, [{ accountId: 'acc-dave', deviceIds: ['dev-dave'] }])],
+      ['removeMember', (ctx) => ctx.engine.removeMember(ctx.cid, 'acc-charlie')],
+      ['leaveGroup', (ctx) => ctx.engine.leaveGroup(ctx.cid)],
+      ['addOwnDevice', (ctx) => ctx.engine.addOwnDeviceToAllGroups('dev-tablet')],
+      ['removeOwnDevice', (ctx) => ctx.engine.removeOwnDeviceFromAllGroups('dev-bob', ctx.fake.bobPub)],
+      [
+        'joinByInviteLink',
+        async (ctx) => ctx.engine.joinByInviteLink((await ctx.engine.createInviteLink(ctx.cid)).inviteUrl),
+      ],
+    ];
+
+    it.each(operations)('%s sends the same change again and applies it', async (method, run) => {
+      const ctx = await setupGroup();
+      const requests = intercept(ctx.groupsApi, method, (call) => {
+        if (call === 1) throw lost();
+        if (call === 2) throw new GroupsApiError('UNKNOWN', 502);
+      });
+
+      await run(ctx);
+      // A change of an own device repeats in the background.
+      await vi.waitFor(() => expect(ctx.syncMailbox).toHaveBeenCalled());
+
+      expect(requests).toHaveLength(3);
+      expect(requests[1]).toEqual(requests[0]);
+      expect(requests[2]).toEqual(requests[0]);
+      expect(ctx.fake.crypto.mergePendingCommit).toHaveBeenCalledTimes(1);
+      expect(ctx.fake.crypto.clearPendingCommit).not.toHaveBeenCalled();
+      // A Commit that followed this one could not be opened before the merge: the Mailbox is read again after it.
+      expect(ctx.syncMailbox).toHaveBeenCalledTimes(1);
+      expect(ctx.syncMailbox.mock.invocationCallOrder[0]).toBeGreaterThan(
+        vi.mocked(ctx.fake.crypto.mergePendingCommit).mock.invocationCallOrder[0]!,
+      );
+    });
+
+    it.each(operations)('%s drops the change when the server refuses it at once', async (method, run) => {
+      const ctx = await setupGroup();
+      const requests = intercept(ctx.groupsApi, method, () => {
+        throw new GroupsApiError('NOT_A_MEMBER', 403);
+      });
+
+      await run(ctx).catch(() => undefined);
+
+      expect(requests).toHaveLength(1);
+      expect(ctx.fake.crypto.clearPendingCommit).toHaveBeenCalled();
+      expect(ctx.fake.crypto.mergePendingCommit).not.toHaveBeenCalled();
+    });
+
+    const addDave = (ctx: Ctx) => ctx.engine.addMembers(ctx.cid, [{ accountId: 'acc-dave', deviceIds: ['dev-dave'] }]);
+
+    it('keeps the change when the repeat is refused because the first one is still being recorded', async () => {
+      const ctx = await setupGroup();
+      const requests = intercept(ctx.groupsApi, 'addMembers', (call) => {
+        if (call === 1) throw lost();
+        if (call === 2) throw new GroupsApiError('EPOCH_CONFLICT', 409);
+      });
+
+      await addDave(ctx);
+
+      expect(requests[2]?.envelopeId).toBe(requests[0]?.envelopeId);
+      expect(ctx.fake.crypto.clearPendingCommit).not.toHaveBeenCalled();
+      expect(ctx.fake.crypto.mergePendingCommit).toHaveBeenCalledTimes(1);
+    });
+
+    it('builds the change again when the server keeps answering that someone else was first', async () => {
+      const ctx = await setupGroup();
+      const requests = intercept(ctx.groupsApi, 'addMembers', (call) => {
+        if (call === 1) throw lost();
+        if (call <= 4) throw new GroupsApiError('EPOCH_CONFLICT', 409);
+      });
+
+      await addDave(ctx);
+
+      expect(requests).toHaveLength(5);
+      expect(requests[4]?.envelopeId).not.toBe(requests[0]?.envelopeId);
+      expect(ctx.fake.crypto.clearPendingCommit).toHaveBeenCalledTimes(1);
+      expect(ctx.syncMailbox).toHaveBeenCalledTimes(1);
+    });
+
+    it('counts only refusals in a row', async () => {
+      const ctx = await setupGroup();
+      const requests = intercept(ctx.groupsApi, 'addMembers', (call) => {
+        if (call === 1 || call === 4) throw lost();
+        if (call < 7) throw new GroupsApiError('EPOCH_CONFLICT', 409);
+      });
+
+      await addDave(ctx);
+
+      expect(new Set(requests.map((r) => r.envelopeId)).size).toBe(1);
+      expect(ctx.fake.crypto.clearPendingCommit).not.toHaveBeenCalled();
+    });
+
+    it('gives up when repeats get an unknown answer and the server did not take the change', async () => {
+      const ctx = await setupGroup();
+      let calls = 0;
+      ctx.groupsApi.addMembers = vi.fn(async () => {
+        calls += 1;
+        throw calls === 1 ? lost() : new GroupsApiError('UNKNOWN', 404);
+      });
+
+      await expect(addDave(ctx)).rejects.toMatchObject({ status: 404 });
+      expect(ctx.fake.crypto.clearPendingCommit).toHaveBeenCalled();
+    });
+
+    it.each(['addOwnDevice', 'removeOwnDevice'] as const)(
+      '%s does not hold up its caller while the server does not answer, and keeps the change on stop()',
+      async (method) => {
+        const ctx = await setupGroup();
+        ctx.sleep.mockImplementation(() => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 1)));
+        const api = vi.fn(async () => {
+          throw lost();
+        });
+        ctx.groupsApi[method] = api;
+        const run = operations.find(([name]) => name === method)![1];
+
+        await run(ctx);
+        // Neither does a second change of the group, which waits for the first.
+        await run(ctx);
+        await vi.waitFor(() => expect(api.mock.calls.length).toBeGreaterThan(3));
+        ctx.engine.stop();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const sent = api.mock.calls.length;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(api.mock.calls.length).toBe(sent);
+        expect(ctx.fake.crypto.clearPendingCommit).not.toHaveBeenCalled();
+      },
+    );
+
+    it('tells the caller that a new own device is not ready even behind an unanswered change', async () => {
+      const ctx = await setupGroup();
+      ctx.sleep.mockImplementation(() => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 1)));
+      ctx.groupsApi.removeOwnDevice = vi.fn(async () => {
+        throw lost();
+      });
+      await ctx.engine.removeOwnDeviceFromAllGroups('dev-bob', ctx.fake.bobPub);
+      ctx.keysApi.claim = vi.fn(async () => {
+        throw new Error('no key package yet');
+      });
+
+      await expect(ctx.engine.addOwnDeviceToAllGroups('dev-tablet')).rejects.toThrow('KEY_PACKAGE_NOT_READY');
+      ctx.engine.stop();
+    });
+
+    it('keeps an unanswered join on stop()', async () => {
+      const ctx = await setupGroup();
+      const { inviteUrl } = await ctx.engine.createInviteLink(ctx.cid);
+      ctx.groupsApi.joinByInviteLink = vi.fn(async () => {
+        ctx.engine.stop();
+        throw lost();
+      });
+
+      await expect(ctx.engine.joinByInviteLink(inviteUrl)).rejects.toThrow('stopped');
+      expect(ctx.fake.crypto.clearPendingCommit).not.toHaveBeenCalled();
+    });
+
+    it('goes on through an expired session and an answer without a body', async () => {
+      const ctx = await setupGroup();
+      const original = ctx.groupsApi.addMembers;
+      let calls = 0;
+      ctx.groupsApi.addMembers = vi.fn(async (...args) => {
+        calls += 1;
+        if (calls === 1) return undefined as never;
+        if (calls === 2) throw new GroupsApiError('UNAUTHENTICATED', 401);
+        if (calls === 3) throw new GroupsApiError('RATE_LIMITED', 429);
+        return original(...(args as Parameters<typeof original>));
+      });
+
+      await addDave(ctx);
+
+      expect(calls).toBe(4);
+      expect(ctx.fake.crypto.clearPendingCommit).not.toHaveBeenCalled();
+      expect(ctx.fake.crypto.mergePendingCommit).toHaveBeenCalledTimes(1);
+    });
+
+    it('gives up and drops the change when the server keeps failing and did not take it', async () => {
+      const ctx = await setupGroup();
+      ctx.groupsApi.addMembers = vi.fn(async () => {
+        throw new GroupsApiError('UNKNOWN', 500);
+      });
+
+      await expect(addDave(ctx)).rejects.toMatchObject({ status: 500 });
+
+      expect(ctx.fake.crypto.clearPendingCommit).toHaveBeenCalled();
+      expect(ctx.fake.crypto.mergePendingCommit).not.toHaveBeenCalled();
+    });
+
+    it('gives up a join by link when the server keeps failing and did not take it', async () => {
+      const ctx = await setupGroup();
+      const { inviteUrl } = await ctx.engine.createInviteLink(ctx.cid);
+      ctx.groupsApi.getGroup = vi.fn(async () => {
+        throw new GroupsApiError('NOT_A_MEMBER', 403);
+      });
+      ctx.groupsApi.joinByInviteLink = vi.fn(async () => {
+        throw new GroupsApiError('UNKNOWN', 500);
+      });
+
+      await expect(ctx.engine.joinByInviteLink(inviteUrl)).rejects.toMatchObject({ status: 500 });
+
+      expect(ctx.fake.crypto.clearPendingCommit).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not give up while the server fails but has moved on, and stops waiting on stop()', async () => {
+      const ctx = await setupGroup();
+      let calls = 0;
+      ctx.groupsApi.addMembers = vi.fn(async (_tok, _cid, req) => {
+        calls += 1;
+        ctx.setServerGroup({ ...ctx.getServerGroup()!, epoch: req.expectedEpoch + 1 });
+        if (calls === 12) ctx.engine.stop();
+        throw new GroupsApiError('UNKNOWN', 502);
+      });
+
+      await expect(addDave(ctx)).rejects.toThrow('stopped');
+
+      expect(calls).toBe(12);
+      expect(ctx.fake.crypto.clearPendingCommit).not.toHaveBeenCalled();
+      expect(ctx.fake.crypto.mergePendingCommit).not.toHaveBeenCalled();
+    });
+
+    it('lets the next change of the same group wait', async () => {
+      const ctx = await setupGroup();
+      const order: string[] = [];
+      intercept(ctx.groupsApi, 'addMembers', (call) => {
+        order.push(`add ${call}`);
+        if (call < 3) throw lost();
+      });
+      vi.mocked(ctx.fake.crypto.stageRemoveMembers).mockImplementation(async () => {
+        order.push('remove');
+        return { commit: Uint8Array.from([2]), groupInfo: Uint8Array.from([8]), newEpoch: 3 };
+      });
+
+      await Promise.all([addDave(ctx), ctx.engine.removeMember(ctx.cid, 'acc-charlie')]);
+
+      expect(order).toEqual(['add 1', 'add 2', 'add 3', 'remove']);
+      expect(ctx.fake.crypto.clearPendingCommit).not.toHaveBeenCalled();
+    });
+  });
 });
