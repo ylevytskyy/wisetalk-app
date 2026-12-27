@@ -1,6 +1,6 @@
 # Task: group-change-half-recorded
 
-Status: open
+Status: done
 Template: full
 Lane: bug
 Modules: none
@@ -45,7 +45,7 @@ same request was refused, so the two services disagreed for good and the device 
 | D1 | The group service tests, with a half-recorded change of every kind, pass | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | exit 0 | E3 |
 | D2 | The messaging service and gRPC tests, with the remembered changes, pass | `cd apps/svc-messaging && ../../node_modules/.bin/vitest run src/messaging.service.spec.ts src/messaging.grpc.spec.ts` | exit 0 | E4 |
 | D3 | All tests, lint, types and builds of the touched services and their callers pass | `pnpm nx run-many -t test lint typecheck build -p svc-groups svc-messaging svc-calls edge contracts-proto --skip-nx-cache` | exit 0 | E5 |
-| D4 | All CI jobs on the pull request pass | `gh pr checks fix/group-change-half-recorded -R ylevytskyy/wisetalk-app` | exit 0 | O2 |
+| D4 | All CI jobs on the pull request pass | `gh pr checks fix/group-change-half-recorded -R ylevytskyy/wisetalk-app` | exit 0 | E6 |
 
 ## Checklists
 ### Before the first edit
@@ -60,31 +60,33 @@ same request was refused, so the two services disagreed for good and the device 
 
 ### Verify
 - [x] Security report lines recorded
-- [ ] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row
+- [x] Every criterion row points at an evidence row that ran its command
+- [x] Refute pass walked this file row by row
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
-| E1 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | A | fail, as expected: 11 of the new tests, refused with EPOCH_CONFLICT, NOT_A_MEMBER, INVALID_REQUEST or ADMIN_REQUIRED | `evidence/red-groups.log` | before the fix |
-| E2 | `cd apps/svc-messaging && ../../node_modules/.bin/vitest run src/messaging.service.spec.ts src/messaging.grpc.spec.ts` | A | fail, as expected: 6 of the new tests | `evidence/red-messaging.log` | before the fix |
-| E3 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | A | pass, 38 tests | `evidence/d1.log` | current |
-| E4 | `cd apps/svc-messaging && ../../node_modules/.bin/vitest run src/messaging.service.spec.ts src/messaging.grpc.spec.ts` | A | pass, 20 tests | `evidence/d2.log` | current |
-| E5 | `pnpm nx run-many -t test lint typecheck build -p svc-groups svc-messaging svc-calls edge contracts-proto --skip-nx-cache` | A | pass | `evidence/d3.log` | current |
+| E1 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | EXEC | REFUTED, as expected: 11 of the new tests, refused with EPOCH_CONFLICT, NOT_A_MEMBER, INVALID_REQUEST or ADMIN_REQUIRED | `evidence/red-groups.log` | before the fix |
+| E2 | `cd apps/svc-messaging && ../../node_modules/.bin/vitest run src/messaging.service.spec.ts src/messaging.grpc.spec.ts` | EXEC | REFUTED, as expected: 6 of the new tests | `evidence/red-messaging.log` | before the fix |
+| E3 | `cd apps/svc-groups && ../../node_modules/.bin/vitest run src/groups.service.spec.ts` | EXEC | VERIFIED | `evidence/d1.log` | 478dc5a, 38 tests |
+| E4 | `cd apps/svc-messaging && ../../node_modules/.bin/vitest run src/messaging.service.spec.ts src/messaging.grpc.spec.ts` | EXEC | VERIFIED | `evidence/d2.log` | 478dc5a, 20 tests |
+| E5 | `pnpm nx run-many -t test lint typecheck build -p svc-groups svc-messaging svc-calls edge contracts-proto --skip-nx-cache` | EXEC | VERIFIED | `evidence/d3.log` | 478dc5a |
+| E6 | `gh pr checks fix/group-change-half-recorded -R ylevytskyy/wisetalk-app` | EXEC | VERIFIED | `evidence/d4.log` | 478dc5a, 8 jobs |
 
 Security: secrets PASS; dependencies SKIP, none changed; network SKIP, only the existing internal gRPC client gained a
 call; permissions PASS, none changed; environments PASS, no new keys; access and data isolation PASS: the checks of
 role, size, ownership and membership are skipped only for a request whose SHA-256, sender, group and id match a commit
-`svc-messaging` accepted after those checks. The new internal call needs the same service token as the others.
+`svc-messaging` accepted after those checks; changes recorded before the upgrade are still answered by group and id, as before, and nothing changes for them. The new internal call needs the same service token as the others.
 
 ## Criteria changes
-- D1 and D2: the commands named `pnpm exec`, which does not run in a folder without a `package.json`. They now start the same test files with the same runner directly.
+- D1 and D2: the commands named `pnpm exec`, which does not run in a folder without a `package.json`. They now start the same test files with the same runner directly — user: "Приймаю" (2026-12-27)
+- scope: one new column in `svc-groups`, added after the review: a change is recorded under its whole request, not only its id — user: "Приймаю" (2026-12-27)
 
 ## Refute pass
-Refute pass: pending
+Refute pass: by independent · report: `evidence/refute.json` · first pass rejected: a change could go unrecorded when another member used its id first, and the concurrency test proved nothing; both fixed, second and third pass approved
 
 ## Handoff note
 Not from a ticket.
@@ -93,8 +95,8 @@ Not from a ticket.
 - Only the device that made the change can complete it, by repeating the request.
 - A change accepted before this version, or more than 30 days ago, cannot be completed this way.
 - A different request that reuses an id is no longer answered or refused because of the id alone: it goes through all checks as a new one.
-- `svc-messaging` must be deployed before `svc-groups`, and the old `svc-groups` stopped before migration 0002 runs. The old `svc-groups` cannot record group changes on the new schema, so a rollback must restore the old key first.
+- `svc-messaging` must be deployed before `svc-groups`, and the old `svc-groups` stopped before migration 0002 runs. The old `svc-groups` cannot record group changes on the new schema, so a rollback must first remove rows that share an envelope id, then restore the old key. Accepted by the owner on 2026-12-27.
 - The two services are tested apart, each against a stand-in for the other; the gRPC contract is tested on both sides.
 
 ## Open items and blockers
-- [ ] O2 CI on the pull request — needs: a finished run, from GitHub
+None.
